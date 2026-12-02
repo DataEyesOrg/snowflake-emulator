@@ -77,7 +77,7 @@ append) models.
 | Queries | `SELECT` and set operations, translated by sqlglot; columns by position (`$1`, `t.$2`) and `COLUMN1` ... of a `VALUES` clause; `RESULT_SCAN` and `LAST_QUERY_ID` over the results of recent statements |
 | Semi-structured | `VARIANT`, `OBJECT` and `ARRAY` columns and values; paths (`v:a.b[0]`, `v['a']`, `GET`, `GET_PATH`); `PARSE_JSON`, `TRY_PARSE_JSON`, `CHECK_JSON`, `TO_VARIANT`, `TO_JSON`, `TO_ARRAY`; `OBJECT_CONSTRUCT` (also `_KEEP_NULL` and `OBJECT_CONSTRUCT(*)`), `OBJECT_INSERT` / `DELETE` / `PICK` / `KEYS`, `OBJECT_AGG`; `ARRAY_CONSTRUCT`, `ARRAY_AGG` and the `ARRAY_*` functions; `FLATTEN` with `PATH`, `OUTER`, `RECURSIVE` and `MODE`; `TYPEOF`, `IS_*`, `AS_*`; the implicit conversion of a `VARIANT` compared with or used as a typed value |
 | Conversion | `TRY_CAST`, `TRY_TO_NUMBER` / `DECIMAL` / `DOUBLE` / `BOOLEAN` / `DATE` / `TIME` / `TIMESTAMP*` and their `TO_*` forms; numeric format models in `TO_CHAR` and `TO_NUMBER` (`'999,990.00'`, `'$99.0'`, `'TM9'`); `TO_TIMESTAMP` of text, of an epoch number and of a string of digits |
-| Dates and times | `DATEADD`, `DATEDIFF`, `DATE_TRUNC`, `LAST_DAY`, `ADD_MONTHS`, `MONTHS_BETWEEN`, `NEXT_DAY`, `*_FROM_PARTS`, `EXTRACT` and the `YEAR` ... `DAYOFWEEKISO` family, `INTERVAL` arithmetic, with a `DATE` staying a `DATE`; `TO_CHAR` and `TO_DATE` / `TO_TIME` / `TO_TIMESTAMP` with format models; `CONVERT_TIMEZONE`; dates and timestamps as text in the session's `*_OUTPUT_FORMAT`; `TIMESTAMP_TZ` columns |
+| Dates and times | `DATEADD`, `DATEDIFF`, `DATE_TRUNC`, `LAST_DAY`, `ADD_MONTHS`, `MONTHS_BETWEEN`, `NEXT_DAY`, `*_FROM_PARTS`, `EXTRACT` and the `YEAR` ... `DAYOFWEEKISO` family, `INTERVAL` arithmetic, with a `DATE` staying a `DATE`; `TO_CHAR` and `TO_DATE` / `TO_TIME` / `TO_TIMESTAMP` with format models; `CONVERT_TIMEZONE`; dates and timestamps as text in the session's `*_OUTPUT_FORMAT`, read by its `*_INPUT_FORMAT`; `WEEK_START` and `WEEK_OF_YEAR_POLICY`; `TIMESTAMP_TZ` columns |
 | DML | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, with Snowflake's row-count result sets |
 | DDL | `CREATE` / `DROP` for databases, schemas, tables (also transient and temporary, `LIKE` and `CLONE`), views; `TRUNCATE`; `ALTER TABLE` / `VIEW` (rename, also into another schema; `SWAP WITH`; add / drop / rename / retype column; primary keys; comments); `COMMENT ON` |
 | Catalog | `SHOW` databases, schemas, objects, tables, views (with `TERSE`, `LIKE`, `STARTS WITH`, `LIMIT ... FROM`), columns, primary, unique and imported keys, session parameters; `DESCRIBE TABLE` / `VIEW`; `INFORMATION_SCHEMA` views `SCHEMATA`, `TABLES`, `VIEWS`, `COLUMNS` |
@@ -156,11 +156,21 @@ Dates and conversions:
   `TIMESTAMP_NTZ` with the same value.
 - A date or timestamp becomes text in the session's `*_OUTPUT_FORMAT`,
   Snowflake's defaults unless set. A view keeps the format of the session
-  that created it. The `*_INPUT_FORMAT` parameters, `WEEK_START` and
-  `WEEK_OF_YEAR_POLICY` are accepted but not applied.
-- Text is read as a date by DuckDB's rules: ISO dates and timestamps, and a
-  string of digits as an epoch. Snowflake's guessing of other layouts
-  (`15-Jan-2024`, `01/15/2024`) is not there; give `TO_DATE` a format.
+  that created it, and so it does the input formats and the week settings
+  below.
+- Text is read as a date the way Snowflake's `AUTO` detection reads it: ISO
+  dates and timestamps, the other layouts its documentation lists
+  (`17-DEC-1980`, `12/17/1980`, `Thu, 21 Dec 2000 16:01:07 +0200`,
+  `04:01 PM`), and a string of digits as an epoch. `DATE_INPUT_FORMAT`,
+  `TIME_INPUT_FORMAT` and `TIMESTAMP_INPUT_FORMAT` replace the detection
+  with one format. This holds for `TO_DATE` and its kin, casts, and text
+  inserted into or compared with a column of dates; text that reaches a
+  date column some other way (a bind, a column whose type is not known) is
+  read by DuckDB's rules, which are ISO only.
+- `WEEK_START` and `WEEK_OF_YEAR_POLICY` are applied to `DAYOFWEEK`, `WEEK`,
+  `YEAROFWEEK`, `DATE_TRUNC`, `LAST_DAY` and `DATEDIFF` by weeks, and to the
+  same date parts in `EXTRACT` / `DATE_PART`; the results match the examples
+  of Snowflake's documentation.
 - Format models know `YYYY`, `YY`, `MM`, `MON`, `MMMM`, `DD`, `DY`, `HH24`,
   `HH12`, `AM` / `PM`, `MI`, `SS`, `FF0`-`FF9`, `TZH` and `TZM`; anything else
   in a format stands for itself. A format must be a literal.

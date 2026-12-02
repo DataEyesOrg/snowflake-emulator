@@ -1377,8 +1377,21 @@ def _arrow_table(rows: list[Any], width: int) -> pa.Table | None:
         return None
 
 
+_DATE_PARAMETERS = (
+    "DATE_INPUT_FORMAT",
+    "TIME_INPUT_FORMAT",
+    "TIMESTAMP_INPUT_FORMAT",
+    "WEEK_START",
+    "WEEK_OF_YEAR_POLICY",
+)
+
+
 def _output_formats(session: Session) -> dict[str, str]:
-    """How the session prints dates and times, by kind: its *_OUTPUT_FORMAT parameters."""
+    """How the session prints and reads dates and times.
+
+    Its *_OUTPUT_FORMAT parameters by the kind they print, and its input
+    formats and week settings by their own names.
+    """
     parameters = session.parameters
     general = str(parameters.get("TIMESTAMP_OUTPUT_FORMAT") or "")
     found = {
@@ -1388,6 +1401,9 @@ def _output_formats(session: Session) -> dict[str, str]:
         semi.TIMESTAMP_LTZ: parameters.get("TIMESTAMP_LTZ_OUTPUT_FORMAT") or general,
         semi.TIMESTAMP_TZ: parameters.get("TIMESTAMP_TZ_OUTPUT_FORMAT") or general,
     }
+    # What else of the session the rewriter of dates goes by, under its own name.
+    for name in _DATE_PARAMETERS:
+        found[name] = parameters.get(name)
     return {kind: str(pattern) for kind, pattern in found.items() if pattern}
 
 

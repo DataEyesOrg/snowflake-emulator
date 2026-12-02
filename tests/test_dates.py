@@ -273,12 +273,154 @@ def test_a_conversion_that_fails_is_an_error_and_its_try_form_is_null(cur):
     for sql in ("select to_timestamp('junk' || s) from e", "select ('x' || s)::timestamp from e"):
         with pytest.raises(ProgrammingError) as caught:
             cur.execute(sql)
-        assert caught.value.errno == 100038
+        assert caught.value.errno == 100035
+        assert "Timestamp 'junk" in caught.value.msg or "Timestamp 'x" in caught.value.msg
+    with pytest.raises(ProgrammingError) as caught:
+        cur.execute("select to_time('x' || s) from e")
+    assert caught.value.errno == 100108
+    # A date with slashes is month first; Snowflake reads no year first.
+    with pytest.raises(ProgrammingError, match="Timestamp '2024/01/15' is not recognized"):
+        cur.execute("select to_date('2024/01/15')")
     cur.execute(
         "select try_to_timestamp('x' || s), try_to_date('x' || s), try_to_number(s), "
-        "try_cast('x' || s as timestamp), try_to_timestamp_ltz('x' || s) from e"
+        "try_cast('x' || s as timestamp), try_to_timestamp_ltz('x' || s), try_to_time('x' || s) "
+        "from e"
     )
-    assert cur.fetchone() == (None,) * 5
+    assert cur.fetchone() == (None,) * 6
+
+
+def test_text_put_into_a_column_is_read_by_the_formats_snowflake_detects(cur):
+    cur.execute("create table auto (d date, ts timestamp_ntz, tz timestamp_ltz, t time)")
+    cur.execute(
+        "insert into auto values ('12/17/1980', '17-DEC-1980', "
+        "'Thu, 21 Dec 2000 16:01:07 +0200', '04:01 PM')"
+    )
+    cur.execute("insert into auto (d, t) select '2/18/2008', s from (select '04:01:07 AM' s)")
+    cur.execute("select d, ts, tz::timestamp_ntz, t from auto where d = '12/17/1980'")
+    assert cur.fetchall() == [
+        (
+            dt.date(1980, 12, 17),
+            dt.datetime(1980, 12, 17),
+            dt.datetime(2000, 12, 21, 14, 1, 7),
+            dt.time(16, 1),
+        )
+    ]
+    cur.execute("update auto set d = '1/2/2009' where t = '04:01:07 AM'")
+    cur.execute("select d from auto where t < '05:00 AM'")
+    assert cur.fetchall() == [(dt.date(2009, 1, 2),)]
+
+
+def test_the_session_input_formats_are_applied(cur):
+    cur.execute(
+        "alter session set date_input_format = 'DD/MM/YYYY', time_input_format = 'HH24.MI', "
+        "timestamp_input_format = 'DD.MM.YYYY HH24:MI:SS.FF TZHTZM'"
+    )
+    cur.execute(
+        "select to_date('05/02/2013'), '05/02/2013'::date, try_to_date('2013-02-05'), "
+        "to_time('20.57'), to_timestamp_ntz('05.02.2013 10:20:30.5 +0000'), "
+        "try_to_timestamp('2013-02-05 10:20:30'), to_date('2013-02-05', 'YYYY-MM-DD'), "
+        "to_date('05/02/' || '2013')"
+    )
+    assert cur.fetchone() == (
+        dt.date(2013, 2, 5),
+        dt.date(2013, 2, 5),
+        None,  # the format is the only one read
+        dt.time(20, 57),
+        dt.datetime(2013, 2, 5, 10, 20, 30, 500000),
+        None,
+        dt.date(2013, 2, 5),  # a format given to the function wins
+        dt.date(2013, 2, 5),
+    )
+    cur.execute("create table fed (d date, t time)")
+    cur.execute("insert into fed values ('05/02/2013', '20.57')")
+    cur.execute("select d, t from fed where d = '05/02/2013'")
+    assert cur.fetchall() == [(dt.date(2013, 2, 5), dt.time(20, 57))]
+    with pytest.raises(ProgrammingError):
+        cur.execute("select to_date('2013-02-05')")
+    cur.execute("alter session unset date_input_format")
+    cur.execute("select to_date('2013-02-05')")
+    assert cur.fetchone() == (dt.date(2013, 2, 5),)
+
+
+# The examples of "Calendar weeks and weekdays" in Snowflake's documentation.
+_WEEK_DAYS = [
+    "2016-12-30",
+    "2016-12-31",
+    "2017-01-01",
+    "2017-01-02",
+    "2017-01-03",
+    "2017-01-04",
+    "2017-01-05",
+    "2017-12-30",
+    "2017-12-31",
+]
+_MONDAYS = ["2016-12-26"] * 3 + ["2017-01-02"] * 4 + ["2017-12-25"] * 2
+_SUNDAYS = ["2017-01-01"] * 3 + ["2017-01-08"] * 4 + ["2017-12-31"] * 2
+_WEEKS_ON = [0, 0, 0, 1, 1, 1, 1, 52, 52]
+# WEEK_START: DAYOFWEEK, DATE_TRUNC('week'), LAST_DAY(.., 'week'), DATEDIFF('week', ..).
+_WEEK_STARTS = {
+    0: ([5, 6, 0, 1, 2, 3, 4, 6, 0], _MONDAYS, _SUNDAYS, _WEEKS_ON),
+    1: ([5, 6, 7, 1, 2, 3, 4, 6, 7], _MONDAYS, _SUNDAYS, _WEEKS_ON),
+    3: (
+        [3, 4, 5, 6, 7, 1, 2, 4, 5],
+        ["2016-12-28"] * 5 + ["2017-01-04"] * 2 + ["2017-12-27"] * 2,
+        ["2017-01-03"] * 5 + ["2017-01-10"] * 2 + ["2018-01-02"] * 2,
+        [0, 0, 0, 0, 0, 1, 1, 52, 52],
+    ),
+}
+_ISO_WEEKS = [52, 52, 52, 1, 1, 1, 1, 52, 52]
+_ISO_YEARS = [2016, 2016, 2016, 2017, 2017, 2017, 2017, 2017, 2017]
+# (WEEK_OF_YEAR_POLICY, WEEK_START): WEEK and YEAROFWEEK.
+_WEEKS_OF_YEAR = {
+    (0, 0): (_ISO_WEEKS, _ISO_YEARS),
+    (0, 3): ([53, 53, 53, 53, 53, 1, 1, 52, 52], [2016] * 5 + [2017] * 4),
+    (1, 1): ([53, 53, 1, 2, 2, 2, 2, 53, 53], [2016] * 2 + [2017] * 7),
+    (1, 3): ([53, 53, 1, 1, 1, 2, 2, 53, 53], [2016] * 2 + [2017] * 7),
+}
+
+
+@pytest.fixture
+def weeks(cur):
+    cur.execute("create table week_examples (d date)")
+    cur.execute("insert into week_examples values " + ", ".join(f"('{d}')" for d in _WEEK_DAYS))
+    return cur
+
+
+@pytest.mark.parametrize("start", _WEEK_STARTS)
+def test_week_start_moves_the_first_day_of_the_week(weeks, start):
+    weeks.execute(f"alter session set week_start = {start}")
+    weeks.execute(
+        "select dayofweek(d), date_trunc('week', d), last_day(d, 'week'), "
+        "datediff('week', '2017-01-01', d), date_part(dow, d), "
+        "date_trunc('week', d::timestamp) from week_examples order by d"
+    )
+    rows = weeks.fetchall()
+    days, firsts, lasts, between = _WEEK_STARTS[start]
+    assert [row[0] for row in rows] == days
+    assert [str(row[1]) for row in rows] == firsts
+    assert [str(row[2]) for row in rows] == lasts
+    assert [row[3] for row in rows] == between
+    assert [row[4] for row in rows] == days
+    assert [str(row[5].date()) for row in rows] == firsts
+    assert type_names(weeks)[1:3] == ["DATE", "DATE"]
+
+
+@pytest.mark.parametrize(("policy", "start"), _WEEKS_OF_YEAR)
+def test_the_week_of_the_year_goes_by_the_policy_and_the_first_day(weeks, policy, start):
+    weeks.execute(f"alter session set week_of_year_policy = {policy}, week_start = {start}")
+    weeks.execute(
+        "select week(d), weekiso(d), yearofweek(d), yearofweekiso(d), weekofyear(d), "
+        "date_part(week, d), extract(yearofweek from d) from week_examples order by d"
+    )
+    rows = weeks.fetchall()
+    numbers, years = _WEEKS_OF_YEAR[policy, start]
+    assert [row[0] for row in rows] == numbers
+    assert [row[1] for row in rows] == _ISO_WEEKS  # the ISO functions take no notice
+    assert [row[2] for row in rows] == years
+    assert [row[3] for row in rows] == _ISO_YEARS
+    assert [row[4] for row in rows] == numbers
+    assert [row[5] for row in rows] == numbers
+    assert [row[6] for row in rows] == years
 
 
 @pytest.mark.parametrize(

@@ -54,6 +54,9 @@ def session_gone() -> SnowflakeError:
 
 _JSON_ERROR = "Error parsing JSON"
 _NOT_A_NUMBER = re.compile(r"Numeric value '.*' is not recognized")
+# Raised by the macros behind TO_TIMESTAMP, TO_DATE and TO_TIME.
+_NOT_A_DATE = re.compile(r"(Timestamp|Time) '.*' is not recognized")
+_NOT_A_DATE_CODES = {"Timestamp": "100035", "Time": "100108"}
 
 
 def from_duckdb(exc: duckdb.Error) -> SnowflakeError:
@@ -67,6 +70,9 @@ def from_duckdb(exc: duckdb.Error) -> SnowflakeError:
         return syntax_error(detail)
     if isinstance(exc, duckdb.BinderException):
         return SnowflakeError("000904", "42000", f"SQL compilation error:\n{detail}")
+    if _NOT_A_DATE.search(detail):
+        found = _NOT_A_DATE.search(detail)
+        return SnowflakeError(_NOT_A_DATE_CODES[found.group(1)], "22007", found.group(0))
     if isinstance(exc, duckdb.ConversionException):
         return SnowflakeError("100038", "22018", detail)
     if isinstance(exc, duckdb.ConstraintException):

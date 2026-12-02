@@ -181,3 +181,25 @@ select d, row_number() over (order by d) from t where d is not null order by d d
 
 select to_date(d::varchar), d::timestamp, ts::date, ts::time from t where id = 1;
 --> [["2024-01-31", "2024-01-31T00:00:00", "2024-01-31", "23:59:59"]]
+
+-- The formats AUTO detects besides ISO, with the examples of Snowflake's documentation.
+select to_date('17-DEC-1980'), to_date('12/17/1980'), '12/17/1980'::date, try_to_date('1980/12/17');
+--> [["1980-12-17", "1980-12-17", "1980-12-17", null]]
+
+select to_timestamp('2/18/2008 02:36:48'), to_timestamp('2013-04-28T20'), to_timestamp('2013-04-28 20'), to_timestamp('2013-04-28T20:57');
+--> [["2008-02-18T02:36:48", "2013-04-28T20:00:00", "2013-04-28T20:00:00", "2013-04-28T20:57:00"]]
+
+select to_timestamp_ntz('Thu, 21 Dec 2000 16:01:07 +0200'), to_timestamp_ntz('Thu, 21 Dec 2000 04:01:07 PM'), to_timestamp_ntz('Thu, 21 Dec 2000 16:01:07.123'), to_timestamp_ntz('Mon Jul 08 18:09:51 +0000 2013');
+--> [["2000-12-21T16:01:07", "2000-12-21T16:01:07", "2000-12-21T16:01:07.123000", "2013-07-08T18:09:51"]]
+
+select to_timestamp_ltz('Thu, 21 Dec 2000 16:01:07 +0200')::timestamp_ntz, to_timestamp_ltz('Mon Jul 08 18:09:51 +0000 2013')::timestamp_ntz, to_timestamp_ltz('2013-04-28 20:57:01 +0700')::timestamp_ntz;
+--> [["2000-12-21T14:01:07", "2013-07-08T18:09:51", "2013-04-28T13:57:01"]]
+
+select to_time('04:01 PM'), to_time('04:01:07 AM'), '07:57:01.123 AM'::time, to_time('20:57'), try_to_time('25 o''clock');
+--> [["16:01:00", "04:01:07", "07:57:01.123000", "20:57:00", null]]
+
+select to_timestamp(column1) from values ('2013-04-05'), ('1487654321'), ('12/17/1980') order by 1;
+--> [["1980-12-17T00:00:00"], ["2013-04-05T00:00:00"], ["2017-02-21T05:18:41"]]
+
+select dayofweek('2017-01-01'::date), week('2017-01-01'::date), weekiso('2017-01-01'::date), yearofweek('2017-01-01'::date), yearofweekiso('2017-01-01'::date), date_trunc('week', '2017-01-01'::date), last_day('2017-01-04'::date, 'week'), datediff('week', '2017-01-01', '2017-12-30'::date);
+--> [[0, 52, 52, 2016, 2016, "2016-12-26", "2017-01-08", 52]]

@@ -87,7 +87,9 @@ _NUMBERS = (
     exp.DayOfMonth,
     exp.DayOfYear,
     exp.WeekOfYear,
+    exp.Week,
     exp.YearOfWeek,
+    exp.YearOfWeekIso,
     exp.Year,
     exp.Quarter,
     exp.Month,
@@ -121,7 +123,9 @@ _MOMENTS: dict[type[exp.Expression], tuple[str, ...]] = {
             exp.DayOfMonth,
             exp.DayOfYear,
             exp.WeekOfYear,
+            exp.Week,
             exp.YearOfWeek,
+            exp.YearOfWeekIso,
             exp.Year,
             exp.Quarter,
             exp.Month,
@@ -140,6 +144,20 @@ _DEFAULT_FORMATS = {
     LTZ: _ZONED_FORMAT,
     TZ: _ZONED_FORMAT,
 }
+
+# The session parameter that tells how text of each kind is read.
+_INPUT_FORMATS = {
+    DATE: "DATE_INPUT_FORMAT",
+    TIME: "TIME_INPUT_FORMAT",
+    **dict.fromkeys(STAMPS, "TIMESTAMP_INPUT_FORMAT"),
+}
+# Literals DuckDB's own cast reads as Snowflake does: ISO dates and times.
+_ISO_TEXT = re.compile(r"\s*\d{1,4}-\d{1,2}-\d{1,2}([ T]\d{1,2}:\d{1,2}(:\d{1,2}(\.\d+)?)?)?\s*")
+_ISO_TIME = re.compile(r"\s*\d{1,2}:\d{1,2}(:\d{1,2}(\.\d+)?)?\s*")
+# The names of the date parts WEEK_START and WEEK_OF_YEAR_POLICY change.
+_DAY_OF_WEEK = {"DAYOFWEEK", "WEEKDAY", "DOW", "DW"}
+_WEEK = {"WEEK", "W", "WK", "WEEKOFYEAR", "WOY", "WY"}
+_YEAR_OF_WEEK = {"YEAROFWEEK"}
 
 _Rewriter = Any  # semi._Rewriter, which this module only calls back into
 
@@ -196,7 +214,10 @@ def rewrite(rewriter: _Rewriter, node: exp.Expression) -> bool:
         elif kind in semi.SEMI:
             semi.swap(value, lambda v=value: _cast(semi.text(v), "TIMESTAMP", TIMESTAMP))
         elif kind == semi.TEXT:
-            semi.swap(value, lambda v=value: _cast(v, "TIMESTAMP", TIMESTAMP))
+            if _direct(rewriter, value, TIMESTAMP):
+                semi.swap(value, lambda v=value: _cast(v, "TIMESTAMP", TIMESTAMP))
+            else:
+                semi.swap(value, lambda v=value: _read(rewriter, v, TIMESTAMP, False))
     rule = _RULES.get(type(node))
     return bool(rule and rule(rewriter, node))
 
@@ -316,34 +337,78 @@ def _convert(rewriter: _Rewriter, node: exp.Expression) -> bool:
         if text is not None:
             semi.swap(node, lambda: text)
         return text is not None
-    if target in STAMPS and source in (semi.TEXT, semi.NUMBER):
-        if _written_out(value) and target == TIMESTAMP:
-            return False
+    if target in STAMPS and source == semi.NUMBER:
         semi.swap(node, lambda: _timestamp(value, source, target, safe))
         return True
-    if target == DATE and source == semi.TEXT and not _written_out(value):
-        semi.swap(node, lambda: _date(value, safe))
+    if target in _INPUT_FORMATS and source == semi.TEXT and not _direct(rewriter, value, target):
+        semi.swap(node, lambda: _read(rewriter, value, target, safe))
         return True
     return False
 
 
-def _written_out(value: exp.Expression) -> bool:
-    """A literal that is a date and no epoch: DuckDB's own cast reads it."""
-    return isinstance(value, exp.Literal) and not value.name.strip().lstrip("-").isdigit()
+def _input_format(rewriter: _Rewriter, target: str) -> str | None:
+    """The format the session reads text of a kind by; None for AUTO."""
+    pattern = rewriter.formats.get(_INPUT_FORMATS[target]) or "AUTO"
+    return None if pattern.upper() == "AUTO" else pattern
 
 
-def _date(value: exp.Expression, safe: bool) -> exp.Expression:
-    """Text as a DATE: the day of the timestamp it reads as."""
-    return _cast(_timestamp(value, semi.TEXT, TIMESTAMP, safe), "DATE", DATE)
+def _direct(rewriter: _Rewriter, value: exp.Expression, target: str) -> bool:
+    """Whether DuckDB's own cast reads a text as the session does: an ISO literal."""
+    if target in ZONED or not isinstance(value, exp.Literal):
+        return False
+    if _input_format(rewriter, target) is not None:
+        return False
+    return bool((_ISO_TIME if target == TIME else _ISO_TEXT).fullmatch(value.name))
+
+
+def _read(rewriter: _Rewriter, value: exp.Expression, target: str, safe: bool) -> exp.Expression:
+    """Text as a date, a time or a timestamp, read the way the session reads it.
+
+    By the session's ``*_INPUT_FORMAT`` when it has one. Otherwise by AUTO:
+    the formats Snowflake detects, a string of digits being an epoch.
+    """
+    pattern = _input_format(rewriter, target)
+    if pattern is not None:
+        return _parsed(value, pattern, target, safe)
+    if target == TIME:
+        macro = "sf_try_to_time" if safe else "sf_to_time"
+        return semi.call(macro, exp.cast(value, "VARCHAR"), kind=TIME)
+    if target == DATE:
+        # The day of the timestamp it reads as.
+        return _cast(_timestamp(value, semi.TEXT, TIMESTAMP, safe), "DATE", DATE)
+    return _timestamp(value, semi.TEXT, target, safe)
+
+
+def _parsed(value: exp.Expression, pattern: str, target: str, safe: bool) -> exp.Expression:
+    """Text read by a Snowflake date format."""
+    written, zoned = temporal.parse_model(pattern)
+    moment = exp.Anonymous(
+        this="TRY_STRPTIME" if safe else "STRPTIME",
+        expressions=[exp.cast(value, "VARCHAR"), exp.Literal.string(written)],
+    )
+    # In microseconds, whatever the format made strptime answer in.
+    moment = exp.cast(moment, "TIMESTAMPTZ" if zoned else "TIMESTAMP", dialect="duckdb")
+    held = "TIMESTAMPTZ" if target in ZONED else target
+    return _cast(moment, held, target)
 
 
 def _to_date(rewriter: _Rewriter, node: exp.TsOrDsToDate) -> bool:
     value = node.this
     if node.args.get("format") is not None or rewriter.kind(value) != semi.TEXT:
         return False
-    if _written_out(value):
+    if _direct(rewriter, value, DATE):
         return False
-    semi.swap(node, lambda: _date(value, bool(node.args.get("safe"))))
+    semi.swap(node, lambda: _read(rewriter, value, DATE, bool(node.args.get("safe"))))
+    return True
+
+
+def _to_time(rewriter: _Rewriter, node: exp.TsOrDsToTime) -> bool:
+    value = node.this
+    if node.args.get("format") is not None or rewriter.kind(value) != semi.TEXT:
+        return False
+    if _direct(rewriter, value, TIME):
+        return False
+    semi.swap(node, lambda: _read(rewriter, value, TIME, bool(node.args.get("safe"))))
     return True
 
 
@@ -366,7 +431,7 @@ def _unix_to_time(rewriter: _Rewriter, node: exp.UnixToTime) -> bool:
     value, scale = node.this, node.args.get("scale")
     target = rewriter.kind(node)
     if scale is None:
-        semi.swap(node, lambda: _timestamp(value, rewriter.kind(value), target, False))
+        semi.swap(node, lambda: _one(rewriter, value, target, False))
         return True
     if not isinstance(scale, exp.Literal) or scale.is_string:
         raise errors.unsupported("TO_TIMESTAMP with a scale that is not a number")
@@ -391,12 +456,20 @@ def _anonymous(rewriter: _Rewriter, node: exp.Anonymous) -> bool:
         raise errors.unsupported(f"{name} with {len(node.expressions)} arguments")
     value = node.expressions[0]
     if name in _TO_DATE:
-        moment = _timestamp(value, rewriter.kind(value), TIMESTAMP, _TO_DATE[name])
-        semi.swap(node, lambda: _cast(moment, "DATE", DATE))
+        semi.swap(node, lambda: _one(rewriter, value, DATE, _TO_DATE[name]))
         return True
     target, safe = _TO_TIMESTAMP[name]
-    semi.swap(node, lambda: _timestamp(value, rewriter.kind(value), target, safe))
+    semi.swap(node, lambda: _one(rewriter, value, target, safe))
     return True
+
+
+def _one(rewriter: _Rewriter, value: exp.Expression, target: str, safe: bool) -> exp.Expression:
+    """TO_TIMESTAMP or TO_DATE of one argument, by the kind of the argument."""
+    source = rewriter.kind(value)
+    if source == semi.TEXT:
+        return _read(rewriter, value, target, safe)
+    moment = _timestamp(value, source, TIMESTAMP if target == DATE else target, safe)
+    return _cast(moment, "DATE", DATE) if target == DATE else moment
 
 
 def _to_char(rewriter: _Rewriter, node: exp.ToChar) -> bool:
@@ -528,21 +601,23 @@ def _concat(rewriter: _Rewriter, node: exp.Expression) -> bool:
 
 
 def _compared(rewriter: _Rewriter, node: exp.Expression) -> bool:
-    """Text compared with, or assigned to, an instant is read as Snowflake reads it.
+    """Text compared with, or assigned to, a date or a time is read as the session reads it.
 
     DuckDB's own reading stops at '12:00:00 +0200', an offset after a space,
-    which is how Snowflake prints one.
+    which is how Snowflake prints one, and at '12/17/1980'.
     """
     left, right = node.this, node.expression
     for value, other in ((left, right), (right, left)):
         target = rewriter.kind(other)
-        if target in ZONED and rewriter.kind(value) == semi.TEXT:
-            semi.swap(value, lambda v=value, t=target: _timestamp(v, semi.TEXT, t, False))
+        if target not in _INPUT_FORMATS or rewriter.kind(value) != semi.TEXT:
+            continue
+        if not _direct(rewriter, value, target):
+            semi.swap(value, lambda v=value, t=target: _read(rewriter, v, t, False))
     return False  # a VARIANT operand is still to be converted
 
 
 def _insert(rewriter: _Rewriter, node: exp.Insert) -> bool:
-    """Text put into a TIMESTAMP_TZ or TIMESTAMP_LTZ column, likewise."""
+    """Text put into a column of dates or times, likewise."""
     target = node.this
     table = target.this if isinstance(target, exp.Schema) else target
     kinds = rewriter.table_kinds(table) if isinstance(table, exp.Table) else None
@@ -560,9 +635,91 @@ def _insert(rewriter: _Rewriter, node: exp.Insert) -> bool:
         for name, value in zip(names, list(row), strict=False):
             kind = kinds.get(name)
             inner = value.this if isinstance(value, exp.Alias) else value
-            if kind in ZONED and rewriter.kind(inner) == semi.TEXT:
-                semi.swap(inner, lambda v=inner, k=kind: _timestamp(v, semi.TEXT, k, False))
+            if kind not in _INPUT_FORMATS or rewriter.kind(inner) != semi.TEXT:
+                continue
+            if not _direct(rewriter, inner, kind):
+                semi.swap(inner, lambda v=inner, k=kind: _read(rewriter, v, k, False))
     return False
+
+
+def _weeks(rewriter: _Rewriter) -> tuple[int, int]:
+    """WEEK_START and WEEK_OF_YEAR_POLICY of the session."""
+    try:
+        start = int(rewriter.formats.get("WEEK_START") or 0)
+        policy = int(rewriter.formats.get("WEEK_OF_YEAR_POLICY") or 0)
+    except ValueError:
+        return 0, 0
+    return (start if 0 <= start <= 7 else 0), policy
+
+
+def _week_call(name: str, start: int, *values: exp.Expression, kind: str | None) -> exp.Expression:
+    # 0 is the legacy setting, under which weeks start on Monday as well.
+    return semi.call(name, *values, exp.Literal.number(max(start, 1)), kind=kind)
+
+
+def _week_part(rewriter: _Rewriter, node: exp.Expression, part: str, value: exp.Expression) -> bool:
+    """DAYOFWEEK, WEEK and YEAROFWEEK where the session's weeks are not ISO weeks."""
+    start, policy = _weeks(rewriter)
+    if part in _DAY_OF_WEEK and start >= 1:
+        name = "sf_dayofweek"
+    elif part in _WEEK and policy == 1:
+        name = "sf_week_of_january"
+    elif part in _WEEK and start >= 2:
+        name = "sf_week"
+    elif part in _YEAR_OF_WEEK and policy == 1:
+        semi.swap(node, lambda: semi.marked(exp.Year(this=value), semi.NUMBER))
+        return True
+    elif part in _YEAR_OF_WEEK and start >= 2:
+        name = "sf_yearofweek"
+    else:
+        return False
+    semi.swap(node, lambda: _week_call(name, start, value, kind=semi.NUMBER))
+    return True
+
+
+def _day_of_week(rewriter: _Rewriter, node: exp.Expression) -> bool:
+    return _week_part(rewriter, node, "DAYOFWEEK", node.this)
+
+
+def _week(rewriter: _Rewriter, node: exp.Expression) -> bool:
+    return _week_part(rewriter, node, "WEEK", node.this)
+
+
+def _year_of_week(rewriter: _Rewriter, node: exp.Expression) -> bool:
+    return _week_part(rewriter, node, "YEAROFWEEK", node.this)
+
+
+def _extract(rewriter: _Rewriter, node: exp.Extract) -> bool:
+    return _week_part(rewriter, node, node.this.name.upper(), node.expression)
+
+
+def _trunc(rewriter: _Rewriter, node: exp.Expression) -> bool:
+    start, _ = _weeks(rewriter)
+    if start < 2 or _unit(node.args.get("unit")) != "WEEK":
+        return _same_kind(rewriter, node)
+    value, kind = node.this, rewriter.kind(node.this)
+    monday = semi.swap(node, lambda: _week_call("sf_week_trunc", start, value, kind=kind))
+    if kind == DATE:
+        _as_date(monday)
+    return True
+
+
+def _last_day(rewriter: _Rewriter, node: exp.LastDay) -> bool:
+    start, _ = _weeks(rewriter)
+    if start < 2 or _unit(node.args.get("unit")) != "WEEK":
+        return False
+    value = node.this
+    semi.swap(node, lambda: _week_call("sf_week_end", start, value, kind=DATE))
+    return True
+
+
+def _date_diff(rewriter: _Rewriter, node: exp.DateDiff) -> bool:
+    start, _ = _weeks(rewriter)
+    if start < 2 or _unit(node.args.get("unit")) != "WEEK":
+        return False
+    first, last = node.expression, node.this
+    semi.swap(node, lambda: _week_call("sf_weeks_between", start, first, last, kind=semi.NUMBER))
+    return True
 
 
 def _time(rewriter: _Rewriter, node: exp.Time) -> bool:
@@ -595,8 +752,14 @@ def _convert_timezone(rewriter: _Rewriter, node: exp.ConvertTimezone) -> bool:
 _RULES: dict[type[exp.Expression], Callable[[_Rewriter, Any], bool]] = {
     exp.DateAdd: _date_add,
     exp.TimeAdd: _date_add,
-    exp.TimestampTrunc: _same_kind,
-    exp.DateTrunc: _same_kind,
+    exp.TimestampTrunc: _trunc,
+    exp.DateTrunc: _trunc,
+    exp.DayOfWeek: _day_of_week,
+    exp.Week: _week,
+    exp.YearOfWeek: _year_of_week,
+    exp.Extract: _extract,
+    exp.LastDay: _last_day,
+    exp.DateDiff: _date_diff,
     exp.AddMonths: _same_kind,
     exp.Interval: _interval,
     exp.Add: _arithmetic,
@@ -605,6 +768,7 @@ _RULES: dict[type[exp.Expression], Callable[[_Rewriter, Any], bool]] = {
     exp.TryCast: _convert,
     exp.Anonymous: _anonymous,
     exp.TsOrDsToDate: _to_date,
+    exp.TsOrDsToTime: _to_time,
     exp.ToChar: _to_char,
     exp.TimeToStr: _time_to_str,
     exp.UnixToTime: _unix_to_time,
