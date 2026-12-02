@@ -65,15 +65,18 @@ def to_duckdb(statement: exp.Expression, lookup: semi.Lookup | None = None) -> s
 
 
 def compile(
-    statement: exp.Expression, lookup: semi.Lookup | None = None
+    statement: exp.Expression,
+    lookup: semi.Lookup | None = None,
+    formats: dict[str, str] | None = None,
 ) -> tuple[str, list[str | None] | None]:
     """DuckDB SQL for a statement, and the kinds of its result columns where known.
 
-    ``lookup`` tells the kinds of a table's columns; see :mod:`sfemu.sql.semi`.
+    ``lookup`` tells the kinds of a table's columns and ``formats`` how the
+    session prints dates and times; see :mod:`sfemu.sql.semi`.
     """
     statement = statement.copy()  # keep Snowflake's types in the caller's tree
     positional.rewrite(statement, lookup)
-    kinds = semi.rewrite(statement, lookup)
+    kinds = semi.rewrite(statement, lookup, formats)
     for data_type in list(statement.find_all(exp.DataType)):
         if data_type.this in _INTEGER_TYPES:
             data_type.replace(exp.DataType.build("DECIMAL(38, 0)"))

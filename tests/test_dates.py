@@ -90,6 +90,34 @@ def test_timestamps_become_text_in_snowflakes_default_formats(cur):
     )
 
 
+def test_the_session_output_formats_are_applied(cur):
+    cur.execute(
+        "alter session set date_output_format = 'DD/MM/YYYY', time_output_format = 'HH12:MI AM', "
+        """timestamp_ntz_output_format = 'YYYY-MM-DD"T"HH24:MI:SS', """
+        "timestamp_output_format = 'DD Mon YYYY HH24:MI TZH:TZM'"
+    )
+    query = (
+        "select d::varchar, to_char(d), ts::varchar, tz::varchar, t::varchar, "
+        "'at ' || ts, concat(d, '|', t), to_char(d, 'YYYY') from e"
+    )
+    assert cur.execute(query).fetchone() == (
+        "31/01/2024",
+        "31/01/2024",
+        "2024-01-31T23:59:59",
+        "31 Jan 2024 12:00 +00:00",  # no format of its own: the general one
+        "10:20 AM",
+        "at 2024-01-31T23:59:59",
+        "31/01/2024|10:20 AM",
+        "2024",  # a format given to TO_CHAR wins
+    )
+    # The values themselves reach the driver as before.
+    cur.execute("select d, ts from e")
+    assert cur.fetchone() == (dt.date(2024, 1, 31), dt.datetime(2024, 1, 31, 23, 59, 59, 500000))
+    cur.execute("alter session unset date_output_format, timestamp_ntz_output_format")
+    cur.execute("select d::varchar, ts::varchar from e")
+    assert cur.fetchone() == ("2024-01-31", "2024-01-31 23:59:59.500")
+
+
 def test_the_session_time_zone_decides_how_an_instant_reads(cur):
     cur.execute("alter session set timezone = 'America/New_York'")
     cur.execute(
@@ -106,6 +134,51 @@ def test_the_session_time_zone_decides_how_an_instant_reads(cur):
     assert in_oslo == dt.datetime(2024, 2, 1, 5, 59, 59, 500000)
     assert parsed.astimezone(dt.UTC) == dt.datetime(2024, 7, 1, 10, tzinfo=dt.UTC)
     assert local.astimezone(dt.UTC) == dt.datetime(2024, 7, 1, 16, tzinfo=dt.UTC)
+
+
+@pytest.mark.parametrize("result_format", ["ARROW", "JSON"])
+def test_a_timestamp_tz_is_an_instant_read_in_the_session_time_zone(cur, result_format):
+    cur.execute(f"alter session set python_connector_query_result_format = '{result_format}'")
+    cur.execute("create table z (id int, at timestamp_tz, seen timestamp_ltz)")
+    cur.execute("insert into z select 1, '2024-01-15 12:00:00 +02:00', '2024-01-15 12:00:00'")
+    cur.execute("insert into z (id, at) values (2, '2024-03-01 00:00:00 -0800'), (3, null)")
+    cur.execute("update z set seen = '2024-03-01T00:00:00Z' where id = 2")
+    cur.execute("describe table z")
+    assert [row[1] for row in cur] == ["NUMBER(38,0)", "TIMESTAMP_TZ(9)", "TIMESTAMP_LTZ(9)"]
+
+    cur.execute("alter session set timezone = 'Asia/Kolkata'")
+    cur.execute(
+        "select at, seen, dateadd(day, 1, at), at::timestamp_ltz, seen::timestamp_tz, "
+        "to_timestamp_tz('2024-07-01 10:00:00 -05:00'), at::varchar from z order by id"
+    )
+    assert type_names(cur) == [
+        "TIMESTAMP_TZ",
+        "TIMESTAMP_LTZ",
+        "TIMESTAMP_TZ",
+        "TIMESTAMP_LTZ",
+        "TIMESTAMP_TZ",
+        "TIMESTAMP_TZ",
+        "TEXT",
+    ]
+    first, second, third = cur.fetchall()
+    kolkata = dt.timedelta(hours=5, minutes=30)
+    # The instant is the one put in; the offset is the session's, not +02:00.
+    assert first[0] == dt.datetime(2024, 1, 15, 10, tzinfo=dt.UTC)
+    assert first[0].utcoffset() == kolkata
+    assert first[5] == dt.datetime(2024, 7, 1, 15, tzinfo=dt.UTC)
+    assert first[5].utcoffset() == kolkata
+    assert first[6] == "2024-01-15 15:30:00.000 +0530"
+    assert second[0] == dt.datetime(2024, 3, 1, 8, tzinfo=dt.UTC)
+    assert second[1] == dt.datetime(2024, 3, 1, tzinfo=dt.UTC)
+    assert third[0] is None
+
+    cur.execute("select id from z where at >= '2024-03-01 00:00:00 -08:00' order by id")
+    assert cur.fetchall() == [(2,)]
+    cur.execute(
+        "create table kept as select at, seen::timestamp_tz zoned, at::timestamp_ltz l from z"
+    )
+    cur.execute("describe table kept")
+    assert [row[1] for row in cur] == ["TIMESTAMP_TZ(9)", "TIMESTAMP_TZ(9)", "TIMESTAMP_LTZ(9)"]
 
 
 def test_to_timestamp_goes_by_the_type_of_its_argument(cur):
@@ -171,10 +244,10 @@ def test_a_format_may_be_literals_joined_together(cur):
 @pytest.mark.parametrize(
     ("sql", "feature"),
     [
-        ("select to_char(n, '999.00') from e", "TO_CHAR with a numeric format"),
+        ("select to_char(n, '9.99EEEE') from e", "TO_CHAR with the format '9.99EEEE'"),
         ("select to_char(d, s) from e", "TO_CHAR with a format that is not a string literal"),
-        ("select to_number('1,234', '9,999')", "TO_NUMBER with a format"),
-        ("select try_to_number(s, '999') from e", "TO_NUMBER with a format"),
+        ("select to_number('12%', '99%')", "TO_NUMBER with the format '99%'"),
+        ("select to_number(s, s) from e", "TO_NUMBER with a format that is not a string literal"),
     ],
 )
 def test_formats_that_are_not_modelled_are_refused(cur, sql, feature):
@@ -182,6 +255,18 @@ def test_formats_that_are_not_modelled_are_refused(cur, sql, feature):
         cur.execute(sql)
     assert caught.value.errno == 2
     assert feature in caught.value.msg
+
+
+def test_a_format_is_read_by_the_kind_of_the_value(cur):
+    # MI is a sign for a number and minutes for a time; 99 means nothing to a date.
+    cur.execute(
+        "select to_char(n - n - 7, 'MI99'), to_char(ts, 'MI99'), to_char(t, 'HH24MI') from e"
+    )
+    assert cur.fetchone() == ("- 7", "5999", "1020")
+    with pytest.raises(ProgrammingError) as caught:
+        cur.execute("select to_number('1,23', '9,999')")
+    assert caught.value.errno == 100038
+    assert "Numeric value '1,23' is not recognized" in caught.value.msg
 
 
 def test_a_conversion_that_fails_is_an_error_and_its_try_form_is_null(cur):

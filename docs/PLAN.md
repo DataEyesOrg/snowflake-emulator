@@ -51,7 +51,7 @@ sqlglot, совместимый по протоколу с драйверами 
       `DROP UNIQUE (...)` / `DROP FOREIGN KEY (...)`
 
 Фаза 3, сделано (корпус `tests/conformance/`: `semi_structured.sql`,
-`conversion.sql` и `dates.sql`, 195 запросов, проходит в форматах JSON и Arrow
+`conversion.sql` и `dates.sql`, 208 запросов, проходит в форматах JSON и Arrow
 на коннекторах 5.2, 3.15 и 4.8):
 
 - [x] хранение `VARIANT` / `OBJECT` / `ARRAY` как канонического JSON
@@ -71,9 +71,12 @@ sqlglot, совместимый по протоколу с драйверами 
       остаётся `DATE`; форматы `TO_CHAR` / `TO_DATE`; `CONVERT_TIMEZONE`;
       текстовый вид timestamp как в Snowflake (`sfemu/sql/dates.py`,
       `sfemu/temporal.py`)
-- [ ] настоящий `TIMESTAMP_TZ` (сейчас хранится как момент без смещения);
-      параметры `*_OUTPUT_FORMAT` / `*_INPUT_FORMAT`, `WEEK_START`;
-      числовые форматы `TO_CHAR` / `TO_NUMBER`; наносекунды
+- [x] `TIMESTAMP_TZ` как тип: виден в каталоге и в результатах, момент
+      верный, смещение берётся из часового пояса сессии
+- [x] числовые форматы `TO_CHAR` / `TO_NUMBER` (`sfemu/numbers.py`), сверены
+      с примерами из документации; параметры `*_OUTPUT_FORMAT`
+- [ ] хранить исходное смещение `TIMESTAMP_TZ`; параметры `*_INPUT_FORMAT`,
+      `WEEK_START`; экспоненты и `%` в числовых форматах; наносекунды
 - [x] `OBJECT_CONSTRUCT(*)`, `FLATTEN` с `MODE`; позиционные колонки `$1` и
       `COLUMN1` у `VALUES` (`sfemu/sql/positional.py`); `CREATE TABLE ... CLONE`
 - [ ] структурные типы (сейчас принимаются как обычные `ARRAY` / `OBJECT`)

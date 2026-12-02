@@ -25,8 +25,12 @@ from sfemu import errors, variant
 # The kinds of value the rewrite tells apart.
 VARIANT, ARRAY, OBJECT = "VARIANT", "ARRAY", "OBJECT"
 NUMBER, TEXT, BOOLEAN = "NUMBER", "TEXT", "BOOLEAN"
-DATE, TIME, TIMESTAMP, TIMESTAMP_LTZ = "DATE", "TIME", "TIMESTAMP", "TIMESTAMP_LTZ"
-TEMPORAL = frozenset({DATE, TIME, TIMESTAMP, TIMESTAMP_LTZ})
+DATE, TIME, TIMESTAMP = "DATE", "TIME", "TIMESTAMP"
+TIMESTAMP_LTZ, TIMESTAMP_TZ = "TIMESTAMP_LTZ", "TIMESTAMP_TZ"
+TEMPORAL = frozenset({DATE, TIME, TIMESTAMP, TIMESTAMP_LTZ, TIMESTAMP_TZ})
+# The kinds DuckDB has no type of its own for, and what it holds them as. Which
+# of them a column is is kept by the engine, next to DuckDB's catalog.
+RECORDED = {ARRAY: VARIANT, OBJECT: VARIANT, TIMESTAMP_TZ: TIMESTAMP_LTZ}
 SEMI = frozenset({VARIANT, ARRAY, OBJECT})
 
 # Column name to kind for a table or view, or None if there is no such relation.
@@ -70,9 +74,10 @@ def type_kind(data_type: exp.DataType) -> str | None:
         return DATE
     if this in (_TYPE.TIME, _TYPE.TIMETZ):
         return TIME
-    if this in (_TYPE.TIMESTAMPLTZ, _TYPE.TIMESTAMPTZ):
-        # TIMESTAMP_TZ is kept as an instant too: see sfemu.sql.dates.
+    if this == _TYPE.TIMESTAMPLTZ:
         return TIMESTAMP_LTZ
+    if this == _TYPE.TIMESTAMPTZ:
+        return TIMESTAMP_TZ
     if this in exp.DataType.TEMPORAL_TYPES:
         return TIMESTAMP
     if this == _TYPE.BOOLEAN:
@@ -221,13 +226,18 @@ _AWARE = (
 )
 
 
-def rewrite(statement: exp.Expression, lookup: Lookup | None = None) -> list[str | None] | None:
+def rewrite(
+    statement: exp.Expression,
+    lookup: Lookup | None = None,
+    formats: dict[str, str] | None = None,
+) -> list[str | None] | None:
     """Rewrite a statement in place; return the kinds of its result columns, if known.
 
     ``lookup`` gives the column kinds of a table or view. Without it only what
-    the statement itself shows to be a VARIANT is treated as one.
+    the statement itself shows to be a VARIANT is treated as one. ``formats``
+    are the session's output formats for dates and times, by kind.
     """
-    rewriter = _Rewriter(lookup)
+    rewriter = _Rewriter(lookup, formats)
     rewriter.run(statement)
     return rewriter.projections(statement)
 
@@ -287,8 +297,9 @@ def swap(node: exp.Expression, build: Callable[[], exp.Expression]) -> exp.Expre
 
 
 class _Rewriter:
-    def __init__(self, lookup: Lookup | None) -> None:
+    def __init__(self, lookup: Lookup | None, formats: dict[str, str] | None = None) -> None:
         self._lookup = lookup
+        self.formats = formats or {}
         self._tables: dict[tuple[str, str, str], dict[str, str | None] | None] = {}
         self._done: set[int] = set()
         self._depth = 0
@@ -415,7 +426,7 @@ class _Rewriter:
         definition = None if source.db else cte(source, source.name)
         if definition is not None:
             return self._output(definition, name)
-        columns = self._table(source)
+        columns = self.table_kinds(source)
         if columns is None:
             return None
         return columns.get(name, _MISSING)
@@ -439,7 +450,7 @@ class _Rewriter:
         finally:
             self._depth -= 1
 
-    def _table(self, table: exp.Table) -> dict[str, str | None] | None:
+    def table_kinds(self, table: exp.Table) -> dict[str, str | None] | None:
         if self._lookup is None:
             return None
         key = (table.catalog, table.db, table.name)

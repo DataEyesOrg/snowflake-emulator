@@ -118,6 +118,11 @@ def encode_value(value: Any, column: Column) -> str | None:
         return _encode_epoch(value - _EPOCH_NAIVE)
     if kind == "timestamp_ltz":
         return _encode_epoch(value - _EPOCH_UTC)
+    if kind == "timestamp_tz":
+        # The instant, then the offset it reads with: minutes east of UTC plus
+        # 1440. DuckDB hands the value over in the session's time zone.
+        offset = value.utcoffset() or dt.timedelta()
+        return f"{_encode_epoch(value - _EPOCH_UTC)} {int(offset.total_seconds()) // 60 + 1440}"
     if kind == "binary":
         return bytes(value).hex().upper()
     if kind in ("variant", "array", "object"):

@@ -460,7 +460,7 @@ class Executor:
         type_id, names = dml
         self._check(session, statement)
         truncate = _pop_overwrite(session, statement)
-        sql = translate.to_duckdb(statement, self._lookup(session))
+        sql = self._compile(session, statement)[0]
         cursor = session.cursor
         affected = 0
         with _atomic(session):
@@ -529,7 +529,7 @@ class Executor:
     ) -> list[str | None] | None:
         """Check and run a statement; return the kinds of its result columns, if known."""
         self._check(session, statement, creating)
-        sql, kinds = translate.compile(statement, self._lookup(session))
+        sql, kinds = self._compile(session, statement)
         session.cursor.execute(sql, params)
         return kinds
 
@@ -553,14 +553,14 @@ class Executor:
                 session.cursor.execute(f"DROP TABLE {'.'.join(quote(part) for part in key)}")
             self._copy(session, "TABLE", origin, key)
         engine.forget(key)
-        engine.set_semi_types(key, engine.semi_types.get(origin, {}))
+        engine.set_column_kinds(key, engine.column_kinds.get(origin, {}))
         for constraint in engine.constraints.get(origin, []):
             engine.add_constraint(key, copy.deepcopy(constraint))
 
-    def _semi_types(
+    def _column_kinds_of(
         self, session: Session, statement: exp.Create, key: tuple[str, str, str]
     ) -> dict[str, str]:
-        """Which columns of a relation just created are an ARRAY or an OBJECT."""
+        """The columns of a relation just created that are of a kind kept here."""
         found: dict[str, str] = {}
         if isinstance(statement.this, exp.Schema):
             for column in statement.this.expressions:
@@ -568,7 +568,7 @@ class Executor:
                     found[column.name] = semi.type_kind(column.kind)
         like = statement.find(exp.LikeProperty)
         if like is not None and isinstance(like.this, exp.Table):
-            found.update(self._engine.semi_types.get(_qualify(session, like.this), {}))
+            found.update(self._engine.column_kinds.get(_qualify(session, like.this), {}))
         query = statement.expression
         renamed = [
             column.name
@@ -586,14 +586,21 @@ class Executor:
                 name
                 for (name,) in session.cursor.execute(
                     "SELECT column_name FROM duckdb_columns() WHERE database_name = ? "
-                    "AND schema_name = ? AND table_name = ? AND data_type = 'JSON'",
+                    "AND schema_name = ? AND table_name = ? "
+                    "AND data_type IN ('JSON', 'TIMESTAMP WITH TIME ZONE')",
                     list(key),
                 ).fetchall()
                 if name not in found
             ]
             if names:
                 found.update(translate.output_kinds(query, names, self._lookup(session)))
-        return {name: kind for name, kind in found.items() if kind in (semi.ARRAY, semi.OBJECT)}
+        return {name: kind for name, kind in found.items() if kind in semi.RECORDED}
+
+    def _compile(
+        self, session: Session, statement: exp.Expression
+    ) -> tuple[str, list[str | None] | None]:
+        """DuckDB SQL for a statement as this session, with its catalog and formats, sees it."""
+        return translate.compile(statement, self._lookup(session), _output_formats(session))
 
     def _lookup(self, session: Session) -> semi.Lookup:
         """How the SQL rewrites learn the kinds of a table's columns: from the catalog."""
@@ -609,8 +616,8 @@ class Executor:
                 [database, schema, name],
             ).fetchall()
             kinds = {column: _column_kind(data_type) for column, data_type in found}
-            for column, kind in self._engine.semi_types.get((database, schema, name), {}).items():
-                if kinds.get(column) == semi.VARIANT:
+            for column, kind in self._engine.column_kinds.get((database, schema, name), {}).items():
+                if kinds.get(column) == semi.RECORDED[kind]:
                     kinds[column] = kind
             return kinds or None
 
@@ -633,7 +640,7 @@ class Executor:
                 )
         # Both replace what they find with DuckDB names the checks would reject.
         metadata.expand_information_schema(
-            statement, session.database, self._engine.started, self._engine.semi_types
+            statement, session.database, self._engine.started, self._engine.column_kinds
         )
         self._expand_result_scans(session, statement)
 
@@ -735,18 +742,19 @@ class Executor:
                 raw = cursor.to_arrow_table()
         else:
             fetched = cursor.fetchall()
-        if kinds is None and any(column.type == "variant" for column in columns):
+        if kinds is None and any(column.type in _HELD_AS for column in columns):
             # A star: the kinds are found by the names the columns came out under.
             named = translate.output_kinds(
                 statement, [column.name for column in columns], self._lookup(session)
             )
             kinds = [named[column.name] for column in columns]
         if kinds is not None and len(kinds) == len(columns):
-            # DuckDB holds every semi-structured value as JSON; whether a
-            # column is an ARRAY or an OBJECT is known from the statement.
+            # DuckDB holds every semi-structured value as JSON and every
+            # instant alike; whether a column is an ARRAY, an OBJECT or a
+            # TIMESTAMP_TZ is known from the statement.
             columns = [
                 replace(column, type=kind.lower())
-                if column.type == "variant" and kind in (semi.ARRAY, semi.OBJECT)
+                if semi.RECORDED.get(kind, "").lower() == column.type
                 else column
                 for column, kind in zip(columns, kinds, strict=True)
             ]
@@ -797,7 +805,7 @@ class Executor:
     ) -> QueryResult:
         self._check(session, statement)
         truncate = _pop_overwrite(session, statement)
-        sql = translate.to_duckdb(statement, self._lookup(session))
+        sql = self._compile(session, statement)[0]
         with _atomic(session):
             if truncate:
                 session.cursor.execute(truncate)
@@ -878,7 +886,7 @@ class Executor:
             else:
                 self._run(session, statement, params, creating=target)
                 self._engine.forget(key)
-                self._engine.set_semi_types(key, self._semi_types(session, statement, key))
+                self._engine.set_column_kinds(key, self._column_kinds_of(session, statement, key))
             for constraint in constraints:
                 self._engine.add_constraint(key, constraint)
             if temporary:
@@ -991,9 +999,9 @@ class Executor:
                     for constraint in _pop_column_constraints(action, qualify):
                         steps.append(partial(engine.add_constraint, key, constraint))
                     declared = semi.type_kind(action.kind) if action.kind is not None else None
-                    if declared in (semi.ARRAY, semi.OBJECT):
-                        added = {**engine.semi_types.get(key, {}), action.name: declared}
-                        steps.append(partial(engine.set_semi_types, key, added))
+                    if declared in semi.RECORDED:
+                        added = {**engine.column_kinds.get(key, {}), action.name: declared}
+                        steps.append(partial(engine.set_column_kinds, key, added))
                 if isinstance(action, exp.Drop):
                     for dropped in action.args.get("tables") or []:
                         steps.append(partial(engine.drop_column, key, dropped.name))
@@ -1166,7 +1174,7 @@ class Executor:
             "deleted": any(not isinstance(then, exp.Insert | exp.Update) for then in thens),
         }
         # DuckDB reports one total; Snowflake a count per kind of action taken.
-        sql = translate.to_duckdb(statement, self._lookup(session)) + " RETURNING merge_action"
+        sql = self._compile(session, statement)[0] + " RETURNING merge_action"
         actions = [row[0] for row in session.cursor.execute(sql, params).fetchall()]
         tally = {
             "inserted": actions.count("INSERT"),
@@ -1187,7 +1195,7 @@ class Executor:
             schema=session.schema,
             started=self._engine.started,
             constraints=self._engine.constraints,
-            semi_types=self._engine.semi_types,
+            column_kinds=self._engine.column_kinds,
         )
         return _rows_result(columns, rows)
 
@@ -1218,7 +1226,7 @@ class Executor:
             raise errors.object_not_found(f"{label} '{name}' does not exist or not authorized.")
         constraints = self._engine.constraints.get((database, schema, name), [])
         described = metadata.describe(
-            session.cursor, database, schema, name, constraints, self._engine.semi_types
+            session.cursor, database, schema, name, constraints, self._engine.column_kinds
         )
         return _rows_result(*described)
 
@@ -1339,6 +1347,9 @@ def _resolve_last_query_id(session: Session, statement: exp.Expression) -> None:
         node.replace(exp.Literal.string(ids[index]) if known else exp.Null())
 
 
+# The result types a column of a kind kept by the engine comes out of DuckDB as.
+_HELD_AS = {held.lower() for held in semi.RECORDED.values()}
+
 _DUCKDB_TYPES = {
     "real": "DOUBLE",
     "boolean": "BOOLEAN",
@@ -1346,6 +1357,7 @@ _DUCKDB_TYPES = {
     "time": "TIME",
     "timestamp_ntz": "TIMESTAMP",
     "timestamp_ltz": "TIMESTAMPTZ",
+    "timestamp_tz": "TIMESTAMPTZ",
     "binary": "BLOB",
 }
 
@@ -1363,6 +1375,20 @@ def _arrow_table(rows: list[Any], width: int) -> pa.Table | None:
         return pa.table({f"c{i}": pa.array([row[i] for row in rows]) for i in range(width)})
     except (pa.ArrowException, TypeError, ValueError, OverflowError):
         return None
+
+
+def _output_formats(session: Session) -> dict[str, str]:
+    """How the session prints dates and times, by kind: its *_OUTPUT_FORMAT parameters."""
+    parameters = session.parameters
+    general = str(parameters.get("TIMESTAMP_OUTPUT_FORMAT") or "")
+    found = {
+        semi.DATE: parameters.get("DATE_OUTPUT_FORMAT"),
+        semi.TIME: parameters.get("TIME_OUTPUT_FORMAT"),
+        semi.TIMESTAMP: parameters.get("TIMESTAMP_NTZ_OUTPUT_FORMAT") or general,
+        semi.TIMESTAMP_LTZ: parameters.get("TIMESTAMP_LTZ_OUTPUT_FORMAT") or general,
+        semi.TIMESTAMP_TZ: parameters.get("TIMESTAMP_TZ_OUTPUT_FORMAT") or general,
+    }
+    return {kind: str(pattern) for kind, pattern in found.items() if pattern}
 
 
 def _column_kind(data_type: str) -> str:

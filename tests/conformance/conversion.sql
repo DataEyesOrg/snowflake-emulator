@@ -96,3 +96,50 @@ select nvl(try_to_date(d), '1970-01-01'::date) from raw order by id;
 
 select iff(try_to_number('5') > 3, 'big', 'small'), zeroifnull(try_to_number('x')), nullifzero(0);
 --> [["big", 0, null]]
+
+create or replace table nums (n number(10, 3));
+
+insert into nums values (-12.391), (0), (-1), (0.10), (0.01), (3987), (1.111);
+
+create or replace table floats (f float);
+
+insert into floats values (1.2), (123.456), (1234.56), (-123456.789);
+
+select to_char(n, '">"$99.0"<"') from nums order by n;
+--> [[">-$12.4<"], ["> -$1.0<"], [">  $0.0<"], [">  $0.0<"], [">  $0.1<"], [">  $1.1<"], ["> $##.#<"]]
+
+select to_char(n, '">"B9,999.0"<"') from nums order by n;
+--> [[">   -12.4<"], [">    -1.0<"], [">      .0<"], [">      .0<"], [">      .1<"], [">     1.1<"], ["> 3,987.0<"]]
+
+select to_char(n, '">"TME"<"'), to_char(n, '">"TM9"<"') from nums order by n;
+--> [[">-1.2391E1<", ">-12.391<"], [">-1E0<", ">-1.000<"], [">0E0<", ">0.000<"], [">1E-2<", ">0.010<"], [">1E-1<", ">0.100<"], [">1.111E0<", ">1.111<"], [">3.987E3<", ">3987.000<"]]
+
+select to_char(n, '">"0XXX"<"'), to_char(n, '">"S0XXX"<"') from nums order by n;
+--> [[">FFF4<", ">-000C<"], [">FFFF<", ">-0001<"], [">0000<", ">+0000<"], [">0000<", ">+0000<"], [">0000<", ">+0000<"], [">0001<", ">+0001<"], [">0F93<", ">+0F93<"]]
+
+select to_varchar(f, '999,999.999'), to_varchar(f, 'S000,000.000') from floats order by f desc;
+--> [["   1,234.56 ", "+001,234.560"], ["     123.456", "+000,123.456"], ["       1.2  ", "+000,001.200"], ["-123,456.789", "-123,456.789"]]
+
+select to_varchar(f, 'FM999,999.999') from floats order by f desc;
+--> [["1,234.56"], ["123.456"], ["1.2"], ["-123,456.789"]]
+
+select to_char(12, '99'), to_char(-7, '99'), to_char(12, 'S99'), to_char(-7, 'S99'), to_char(12, '99S'), to_char(-7, '99S');
+--> [[" 12", " -7", "+12", " -7", "12+", " 7-"]]
+
+select to_char(12, 'MI99'), to_char(-7, 'MI99'), to_char(12, '99MI'), to_char(-7, '99MI'), to_char(12, '$99'), to_char(-7, '$99');
+--> [[" 12", "- 7", "12 ", " 7-", " $12", " -$7"]]
+
+select to_char(12, '">"99"<"'), to_varchar(-123.45, '999.99MI'), to_char(1234.5, 'FM9,999.00'), to_char(7, 'FM000');
+--> [["> 12<", "123.45-", "1,234.50", "007"]]
+
+select to_number('012,345.67', '999,999.99', 8, 2), to_number('12,345.67', '999,999.99', 8, 2), to_number(' 12,345.67', '999,999.99', 8, 2), to_number('012,345.67', '000,000.00', 8, 2);
+--> [[12345.67, 12345.67, 12345.67, 12345.67]]
+
+select try_to_number('12,345.67', '000,000.00', 8, 2), try_to_number(' 12,345.67', '000,000.00', 8, 2), try_to_number('$1,234.50', '$9,999.99', 10, 2), try_to_number('abc', '999');
+--> [[null, null, 1234.5, null]]
+
+select to_number(column1, 'MI999|999MI') from values ('-101'), ('102-'), ('103') order by 1;
+--> [[-102], [-101], [103]]
+
+select to_decimal('1,234.567', '9,999.999', 10, 1), to_number('FF', 'XX'), to_number('1.5E2', 'TME');
+--> [[1234.6, 255, 150]]

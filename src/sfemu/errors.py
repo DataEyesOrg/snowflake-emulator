@@ -53,6 +53,7 @@ def session_gone() -> SnowflakeError:
 
 
 _JSON_ERROR = "Error parsing JSON"
+_NOT_A_NUMBER = re.compile(r"Numeric value '.*' is not recognized")
 
 
 def from_duckdb(exc: duckdb.Error) -> SnowflakeError:
@@ -70,6 +71,9 @@ def from_duckdb(exc: duckdb.Error) -> SnowflakeError:
         return SnowflakeError("100038", "22018", detail)
     if isinstance(exc, duckdb.ConstraintException):
         return SnowflakeError("100072", "22000", detail)
+    if _NOT_A_NUMBER.search(detail):
+        # Raised by the function behind TO_NUMBER with a format.
+        return SnowflakeError("100038", "22018", _NOT_A_NUMBER.search(detail).group(0))
     if _JSON_ERROR in detail:
         # Raised by the function behind PARSE_JSON; DuckDB wraps it in its own text.
         message = detail[detail.index(_JSON_ERROR) :].splitlines()[0]

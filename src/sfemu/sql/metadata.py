@@ -27,8 +27,8 @@ OWNER = "SYSADMIN"
 INFORMATION_SCHEMA = "INFORMATION_SCHEMA"
 
 Rows = tuple[list[Column], list[list[Any]]]
-# The ARRAY and OBJECT columns of each table and view: see Engine.semi_types.
-SemiTypes = dict[TableKey, dict[str, str]]
+# The ARRAY and OBJECT columns of each table and view: see Engine.column_kinds.
+ColumnKinds = dict[TableKey, dict[str, str]]
 
 _USER_DATABASE = "database_name NOT IN ({})".format(", ".join(f"'{d}'" for d in INTERNAL_DATABASES))
 _USER_SCHEMA = f"NOT internal AND schema_name <> 'main' AND {_USER_DATABASE}"
@@ -92,7 +92,7 @@ def show(
     schema: str | None,
     started: dt.datetime,
     constraints: dict[TableKey, list[Constraint]],
-    semi_types: SemiTypes,
+    column_kinds: ColumnKinds,
 ) -> Rows:
     """Answer a SHOW command for a session whose current namespace is given."""
     what = str(statement.name).upper()
@@ -108,7 +108,7 @@ def show(
     elif what in ("COLUMNS", *_KEY_KINDS, "IMPORTED KEYS"):
         scope = _table_scope(cursor, statement, database, schema)
         if what == "COLUMNS":
-            return _show_columns(cursor, scope, semi_types)
+            return _show_columns(cursor, scope, column_kinds)
         if what == "IMPORTED KEYS":
             return _show_imported_keys(cursor, scope, constraints, started)
         return _show_keys(cursor, scope, constraints, started, _KEY_KINDS[what])
@@ -143,14 +143,14 @@ def _table_scope(
 def _show_columns(
     cursor: duckdb.DuckDBPyConnection,
     scope: tuple[str | None, str | None, str | None],
-    semi_types: SemiTypes,
+    column_kinds: ColumnKinds,
 ) -> Rows:
     where, params = _where(scope[0], scope[1])
     if scope[2] is not None:
         where, params = f"{where} AND table_name = ?", [*params, scope[2]]
     found = _select(
         cursor,
-        _columns_sql(semi_types),
+        _columns_sql(column_kinds),
         where,
         params,
         order="database_name, schema_name, table_name, column_index",
@@ -180,21 +180,22 @@ def _show_columns(
     return columns, rows
 
 
-def _columns_sql(semi_types: SemiTypes) -> str:
+def _columns_sql(column_kinds: ColumnKinds) -> str:
     """The columns of every relation, an ARRAY or OBJECT column named as one."""
     known = [
-        (*table, column, kind)
-        for table, columns in semi_types.items()
+        (*table, column, kind, semi.RECORDED[kind])
+        for table, columns in column_kinds.items()
         for column, kind in columns.items()
     ]
     if not known:
         return _COLUMNS_SQL
     rows = ", ".join("(" + ", ".join(_literal(value) for value in row) + ")" for row in known)
     return f"""
-SELECT c.* REPLACE (CASE WHEN c.type_name = 'VARIANT' THEN coalesce(k.kind, 'VARIANT')
-                         ELSE c.type_name END AS type_name)
+SELECT c.* REPLACE (CASE WHEN k.held_as = c.type_name THEN k.kind ELSE c.type_name END
+                    AS type_name)
 FROM ({_COLUMNS_SQL}) AS c
-LEFT JOIN (VALUES {rows}) AS k(database_name, schema_name, table_name, column_name, kind)
+LEFT JOIN (VALUES {rows})
+          AS k(database_name, schema_name, table_name, column_name, kind, held_as)
   USING (database_name, schema_name, table_name, column_name)
 """
 
@@ -211,7 +212,7 @@ def _type_json(name: str, precision: int, scale: int, nullable: bool) -> str:
     described: dict[str, Any] = {"type": _JSON_TYPES.get(name, name)}
     if name == "NUMBER":
         described.update(precision=precision, scale=scale)
-    elif name in ("TIME", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ"):
+    elif name in ("TIME", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ"):
         described.update(precision=0, scale=9)
     elif name in ("TEXT", "BINARY"):
         length = 16_777_216 if name == "TEXT" else 8_388_608
@@ -513,14 +514,14 @@ def describe(
     schema: str,
     name: str,
     constraints: list[Constraint],
-    semi_types: SemiTypes,
+    column_kinds: ColumnKinds,
 ) -> Rows:
     """DESCRIBE TABLE or VIEW; the relation is known to exist."""
     primary_key = {c for k in constraints if k.kind == PRIMARY_KEY for c in k.columns}
     unique = {c for k in constraints if k.kind == UNIQUE for c in k.columns}
     found = _select(
         cursor,
-        _columns_sql(semi_types),
+        _columns_sql(column_kinds),
         "database_name = ? AND schema_name = ? AND table_name = ?",
         [database, schema, name],
         order="column_index",
@@ -558,7 +559,7 @@ def _full_type(name: str, precision: int, scale: int) -> str:
         return "VARCHAR(16777216)"
     if name == "BINARY":
         return "BINARY(8388608)"
-    if name in ("TIME", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ"):
+    if name in ("TIME", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ"):
         return f"{name}(9)"
     return name
 
@@ -567,7 +568,7 @@ def _full_type(name: str, precision: int, scale: int) -> str:
 
 
 def _information_schema_views(
-    database: str, started: dt.datetime, semi_types: SemiTypes
+    database: str, started: dt.datetime, column_kinds: ColumnKinds
 ) -> dict[str, str]:
     """DuckDB queries standing in for the INFORMATION_SCHEMA views of one database."""
     db = "'" + database.replace("'", "''") + "'"
@@ -614,7 +615,7 @@ def _information_schema_views(
                    CASE type_name WHEN 'NUMBER' THEN type_scale END AS "NUMERIC_SCALE",
                    CASE WHEN type_name LIKE 'TIME%' THEN 9 END AS "DATETIME_PRECISION",
                    comment AS "COMMENT"
-            FROM ({_columns_sql(semi_types)}) WHERE database_name = {db}""",
+            FROM ({_columns_sql(column_kinds)}) WHERE database_name = {db}""",
     }
 
 
@@ -626,7 +627,7 @@ def expand_information_schema(
     statement: exp.Expression,
     database: str | None,
     started: dt.datetime,
-    semi_types: SemiTypes,
+    column_kinds: ColumnKinds,
 ) -> None:
     """Replace references to INFORMATION_SCHEMA views with queries over DuckDB's catalog.
 
@@ -644,7 +645,7 @@ def expand_information_schema(
                 "Cannot perform SELECT. This session does not have a current database. "
                 "Call 'USE DATABASE', or use a qualified name.",
             )
-        view = _information_schema_views(catalog, started, semi_types).get(table.name)
+        view = _information_schema_views(catalog, started, column_kinds).get(table.name)
         if view is None:
             raise errors.unsupported(f"{INFORMATION_SCHEMA}.{table.name}")
         alias = table.alias or table.name

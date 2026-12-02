@@ -24,6 +24,7 @@ from sfemu.types import Column, encode_value
 
 _EPOCH = pa.field("epoch", pa.int64(), nullable=False)
 _FRACTION = pa.field("fraction", pa.int32(), nullable=False)
+_TIMEZONE = pa.field("timezone", pa.int32(), nullable=False)
 
 
 def snowflake_table(table: pa.Table, columns: list[Column]) -> pa.Table:
@@ -98,19 +99,29 @@ def _column(column: Column, data: pa.Array) -> pa.Array:
         return pc.multiply(data.cast(pa.int64()), _subsecond_multiple(data.type))
     if kind in ("timestamp_ntz", "timestamp_ltz"):
         return _timestamp_struct(data)
+    if kind == "timestamp_tz":
+        return _timestamp_struct(data, zoned=True)
     return data  # boolean, date, binary: DuckDB's encoding already matches
 
 
-def _timestamp_struct(data: pa.Array) -> pa.Array:
-    """A DuckDB timestamp as the epoch/fraction struct Snowflake expects."""
+def _timestamp_struct(data: pa.Array, zoned: bool = False) -> pa.Array:
+    """A DuckDB timestamp as the epoch/fraction struct Snowflake expects.
+
+    A TIMESTAMP_TZ has a third field, the offset it reads with: minutes east
+    of UTC plus 1440. DuckDB's values carry the session's time zone.
+    """
     seconds = pc.floor_temporal(data, unit="second").cast(pa.int64())
     fraction = pc.round(pc.multiply(pc.subsecond(data), 1_000_000_000)).cast(pa.int32())
     mask = data.is_null()
-    return pa.StructArray.from_arrays(
-        [pc.divide(seconds, _unit_multiple(data.type)), fraction],
-        fields=[_EPOCH, _FRACTION],
-        mask=mask,
-    )
+    arrays = [pc.divide(seconds, _unit_multiple(data.type)), fraction]
+    fields = [_EPOCH, _FRACTION]
+    if zoned:
+        unit = _unit_multiple(data.type)
+        wall_clock = pc.local_timestamp(data).cast(pa.int64())
+        ahead = pc.divide(pc.subtract(wall_clock, data.cast(pa.int64())), unit * 60)
+        arrays.append(pc.add(ahead, 1440).cast(pa.int32()).fill_null(1440))
+        fields.append(_TIMEZONE)
+    return pa.StructArray.from_arrays(arrays, fields=fields, mask=mask)
 
 
 def _subsecond_multiple(time_type: pa.DataType) -> int:
