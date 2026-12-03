@@ -11,6 +11,7 @@ import contextlib
 import copy
 import datetime as dt
 import json
+import re
 import threading
 import uuid
 import warnings
@@ -39,8 +40,9 @@ from sfemu.engine import (
     quote,
 )
 from sfemu.errors import SnowflakeError
+from sfemu.sequences import FUNCTION as NEXTVAL
 from sfemu.session import DEFAULT_PARAMETERS, Session
-from sfemu.sql import functions, metadata, semi, translate
+from sfemu.sql import functions, metadata, semi, translate, variables
 from sfemu.types import Column, column_from_duckdb, encode_value, fixed_column, text_column
 
 # Statement type ids as Snowflake reports them. Drivers classify by family
@@ -51,6 +53,7 @@ UPDATE = 0x3200
 DELETE = 0x3300
 MERGE = 0x3500
 MULTI_STATEMENT = 0xA000
+SET = 0x4000
 ALTER_SESSION = 0x4100
 USE = 0x4300
 TRANSACTION = 0x5000
@@ -434,6 +437,7 @@ class Executor:
         self, session: Session, statement: exp.Expression, binds: int
     ) -> QueryResult:
         """The columns a statement would return, without running it."""
+        statement = variables.substitute(statement, session.variables)
         if isinstance(statement, exp.Query):
             # Zero rows of the query give DuckDB's column types; the binds have
             # no values yet, so they are described as NULLs.
@@ -455,6 +459,7 @@ class Executor:
         self, session: Session, statement: exp.Expression, rows: list[list]
     ) -> QueryResult:
         """An array bind: run a DML statement once per row of bind values."""
+        statement = variables.substitute(statement, session.variables)
         dml = _dml_shape(statement)
         if dml is None:
             raise errors.unsupported(f"array bind for {_describe(statement)}")
@@ -474,6 +479,7 @@ class Executor:
         return QueryResult(columns, [counts], type_id)
 
     def _dispatch(self, session: Session, statement: exp.Expression, params: list) -> QueryResult:
+        statement = variables.substitute(statement, session.variables)
         if isinstance(statement, exp.Query):
             return self._query(session, statement, params)
         dml = _dml_shape(statement)
@@ -490,6 +496,8 @@ class Executor:
             return _status(_SUCCESS, DDL)
         if isinstance(statement, exp.Use):
             return self._use(session, statement)
+        if isinstance(statement, exp.Set):
+            return self._set(session, statement, params)
         if isinstance(statement, exp.Alter) and statement.args.get("kind") == "SESSION":
             return self._alter_session(session, statement)
         if isinstance(statement, exp.Alter) and statement.args.get("kind") in _RELATION_KINDS:
@@ -510,6 +518,13 @@ class Executor:
             head, rest = str(statement.this).upper(), str(statement.expression or "")
             if head == "SHOW" and rest.split()[:1] and rest.split()[0].upper() == "GRANTS":
                 return _rows_result(metadata.GRANTS, [])
+            if head == "SHOW" and rest.split()[:1] and rest.split()[0].upper() == "VARIABLES":
+                return _rows_result(*self._show_variables(session, f"SHOW {rest}"))
+            if head == "EXPLAIN":
+                return self._explain(session, statement.expression.name, params)
+            if head == "ALTER" and rest.split()[:1] and rest.split()[0].upper() == "SEQUENCE":
+                self._commit_before_ddl(session)
+                return self._alter_sequence(session, rest)
             if head == "ALTER":
                 self._commit_before_ddl(session)
                 return self._alter_column_comments(session, f"ALTER {rest}")
@@ -517,6 +532,11 @@ class Executor:
                 return _rows_result(*self._show_parameters(session, f"SHOW {rest}"))
         if isinstance(statement, exp.Transaction | exp.Commit | exp.Rollback):
             return self._transaction(session, statement)
+        unset = variables.unset_names(statement)
+        if unset is not None:
+            for name in unset:
+                session.variables.pop(name, None)
+            return _status(_SUCCESS, SET)
         raise errors.unsupported(_describe(statement))
 
     # Queries and DML -------------------------------------------------------
@@ -632,6 +652,7 @@ class Executor:
         self._require_namespace(session, statement)
         _resolve_last_query_id(session, statement)
         translate.check_supported(statement)
+        self._resolve_sequences(session, statement)
         _resolve_context_functions(session, statement)
         for table in translate.relations(statement):
             if table is creating:
@@ -645,6 +666,47 @@ class Executor:
             statement, session.database, self._engine.started, self._engine.column_kinds
         )
         self._expand_result_scans(session, statement)
+
+    def _resolve_sequences(self, session: Session, statement: exp.Expression) -> None:
+        """Turn ``seq.NEXTVAL`` and identity columns into calls for the sequence's next value."""
+        sequences = self._engine.sequences
+        sources: set[str] | None = None
+        for column in list(statement.find_all(exp.Column)):
+            if column.name != "NEXTVAL" or not column.table:
+                continue
+            key = (
+                column.catalog or session.database,
+                column.db or session.schema,
+                column.table,
+            )
+            found = sequences.get(key) if None not in key else None
+            if found is None:
+                if sources is None:
+                    sources = {table.alias_or_name for table in statement.find_all(exp.Table)}
+                    sources |= {alias.name for alias in statement.find_all(exp.TableAlias)}
+                if column.table in sources and not column.db:
+                    continue  # a column that happens to be called NEXTVAL
+                raise errors.object_not_found(
+                    f"Object '{column.table}' does not exist or not authorized."
+                )
+            call: exp.Expression = _next_value(found.id)
+            if isinstance(column.parent, exp.Select) and column.arg_key == "expressions":
+                call = exp.alias_(call, exp.to_identifier("NEXTVAL", quoted=True))
+            column.replace(call)
+        for definition in statement.find_all(exp.ColumnDef):
+            for constraint in definition.args.get("constraints") or []:
+                kind = constraint.kind
+                if isinstance(kind, exp.AutoIncrementColumnConstraint):
+                    identity = sequences.identity()
+                elif isinstance(kind, exp.GeneratedAsIdentityColumnConstraint):
+                    identity = sequences.identity(
+                        _whole(kind.args.get("start"), 1),
+                        _whole(kind.args.get("increment"), 1),
+                        bool(kind.args.get("order")),
+                    )
+                else:
+                    continue
+                constraint.set("kind", exp.DefaultColumnConstraint(this=_next_value(identity.id)))
 
     def _expand_result_scans(self, session: Session, statement: exp.Expression) -> None:
         """Point every RESULT_SCAN('<query id>') at a temporary table holding that result."""
@@ -849,6 +911,7 @@ class Executor:
                     raise _already_exists(name)
                 # Replacing a schema drops it together with its contents.
                 session.cursor.execute(f"DROP SCHEMA {quote(database)}.{quote(name)} CASCADE")
+                self._engine.sequences.drop_namespace(database, name)
             statement.set("replace", False)  # DuckDB has no CREATE OR REPLACE SCHEMA
             session.cursor.execute(translate.to_duckdb(statement))
             session.use(database, name)  # like CREATE DATABASE, this moves the session
@@ -897,6 +960,33 @@ class Executor:
                 session.temporary_tables.discard(key)
             return _status(f"{_RELATION_KINDS[kind]} {name} successfully created.", DDL)
 
+        if kind == "SEQUENCE":
+            self._require_namespace(session, statement)
+            key = _qualify(session, target)
+            name = key[2]
+            if not self._engine.has_schema(key[0], key[1]):
+                raise errors.object_not_found(
+                    f"Schema '{key[0]}.{key[1]}' does not exist or not authorized."
+                )
+            sequences = self._engine.sequences
+            if sequences.get(key) is not None:
+                if if_not_exists:
+                    return _status(f"{name} already exists, statement succeeded.", DDL)
+                if not replace:
+                    raise _already_exists(name)
+            properties = statement.find(exp.SequenceProperties)
+            given = properties.args if properties is not None else {}
+            options = {str(option.name).upper() for option in given.get("options") or []}
+            comment = statement.find(exp.SchemaCommentProperty)
+            sequences.create(
+                key,
+                _whole(given.get("start"), 1),
+                _whole(given.get("increment"), 1),
+                "ORDER" in options,
+                comment.this.name if comment is not None else None,
+            )
+            return _status(f"Sequence {name} successfully created.", DDL)
+
         raise errors.unsupported(f"CREATE {kind}")
 
     def _drop(self, session: Session, statement: exp.Drop) -> QueryResult:
@@ -919,6 +1009,7 @@ class Executor:
                 # Snowflake drops a schema together with its contents.
                 statement.set("cascade", True)
                 session.cursor.execute(translate.to_duckdb(statement))
+                self._engine.sequences.drop_namespace(database, name)
                 if (session.database, session.schema) == (database, name):
                     session.use(database, None)
         elif kind in _RELATION_KINDS:
@@ -931,6 +1022,11 @@ class Executor:
                 session.cursor.execute(translate.to_duckdb(statement))
                 session.temporary_tables.discard(_qualify(session, target))
                 self._engine.forget(_qualify(session, target))
+        elif kind == "SEQUENCE":
+            self._require_namespace(session, statement)
+            key = _qualify(session, target)
+            exists = self._engine.sequences.get(key) is not None
+            self._engine.sequences.drop(key)
         else:
             raise errors.unsupported(f"DROP {kind}")
 
@@ -1009,6 +1105,7 @@ class Executor:
                         steps.append(partial(engine.drop_column, key, dropped.name))
                 single = exp.Alter(this=target.copy(), kind=kind, actions=[action.copy()])
                 translate.check_supported(single)
+                self._resolve_sequences(session, single)
                 steps.append(partial(cursor.execute, translate.to_duckdb(single)))
                 if isinstance(action, exp.RenameColumn):
                     renamed = (action.this.name, action.args["to"].name)
@@ -1198,8 +1295,19 @@ class Executor:
             started=self._engine.started,
             constraints=self._engine.constraints,
             column_kinds=self._engine.column_kinds,
+            sequences=self._engine.sequences,
         )
         return _rows_result(columns, rows)
+
+    def _show_variables(self, session: Session, sql: str) -> metadata.Rows:
+        """SHOW VARIABLES [LIKE '...']."""
+        tokens = translate.tokens(sql)[2:]
+        like = None
+        if tokens:
+            if len(tokens) != 2 or tokens[0][0] != "LIKE" or "STRING" not in tokens[1][0]:
+                raise errors.syntax_error("SHOW VARIABLES takes a LIKE pattern and nothing else.")
+            like = tokens[1][1]
+        return metadata.show_variables(session.id, session.variables, like)
 
     def _show_parameters(self, session: Session, sql: str) -> metadata.Rows:
         """SHOW PARAMETERS [LIKE '...'] [IN SESSION]; other scopes are not kept."""
@@ -1228,7 +1336,13 @@ class Executor:
             raise errors.object_not_found(f"{label} '{name}' does not exist or not authorized.")
         constraints = self._engine.constraints.get((database, schema, name), [])
         described = metadata.describe(
-            session.cursor, database, schema, name, constraints, self._engine.column_kinds
+            session.cursor,
+            database,
+            schema,
+            name,
+            constraints,
+            self._engine.column_kinds,
+            self._engine.sequences,
         )
         return _rows_result(*described)
 
@@ -1263,6 +1377,115 @@ class Executor:
         else:
             raise errors.unsupported(f"USE {kind}")
         return _status(_SUCCESS, USE)
+
+    def _set(self, session: Session, statement: exp.Set, params: list) -> QueryResult:
+        """SET a = <expr> or SET (a, b) = (<expr>, <expr>): session variables."""
+        parsed = variables.assignments(statement)
+        if parsed is None:
+            raise errors.unsupported(_describe(statement))
+        names, values = parsed
+        # One query for all of them: every value is worked out before any is assigned.
+        self._run(session, exp.select(*[value.copy() for value in values]), params)
+        types = [str(d[1]) for d in session.cursor.description]
+        row = session.cursor.fetchone()
+        now = dt.datetime.now(dt.UTC)
+        for name, value, kind in zip(names, row, types, strict=True):
+            old = session.variables.get(name)
+            created = old.created if old is not None else now
+            session.variables[name] = variables.Variable(value, kind, created, now)
+        return _status(_SUCCESS, SET)
+
+    def _explain(self, session: Session, text: str, params: list) -> QueryResult:
+        """EXPLAIN: the statement is compiled and bound, not run; the plan is a stub.
+
+        Snowflake's plan describes its own engine, which is not there. What is
+        true here as there is that a statement that does not compile fails.
+        """
+        found = _EXPLAIN_USING.match(text)
+        form = found.group(1).upper() if found else "TABULAR"
+        statements = translate.parse(text[found.end() :] if found else text)
+        if len(statements) != 1:
+            raise errors.syntax_error("EXPLAIN takes one statement.")
+        statement = variables.substitute(statements[0], session.variables)
+        if not isinstance(statement, exp.Query) and _dml_shape(statement) is None:
+            raise errors.unsupported(f"EXPLAIN of {_describe(statement)}")
+        outputs = ""
+        if isinstance(statement, exp.Query):
+            translate.name_projections(statement)
+        self._check(session, statement)
+        _pop_overwrite(session, statement)
+        sql = self._compile(session, statement)[0]
+        binds = translate.bind_count(statement)
+        session.cursor.execute(f"EXPLAIN {sql}", (params + [None] * binds)[:binds]).fetchall()
+        if isinstance(statement, exp.Query):
+            probe = f"SELECT * FROM ({sql}) LIMIT 0"
+            session.cursor.execute(probe, (params + [None] * binds)[:binds])
+            outputs = ", ".join(d[0] for d in session.cursor.description)
+            session.cursor.fetchall()
+        stats = {"partitionsTotal": 0, "partitionsAssigned": 0, "bytesAssigned": 0}
+        if form == "JSON":
+            plan = {
+                "GlobalStats": stats,
+                "Operations": [[{"id": 0, "operation": "Result", "expressions": [outputs]}]],
+            }
+            return _rows_result([text_column("content")], [[json.dumps(plan)]])
+        if form == "TEXT":
+            lines = [
+                "GlobalStats:",
+                *[f"    {name}={value}" for name, value in stats.items()],
+                "Operations:",
+                f"1:0     ->Result  {outputs}  ",
+            ]
+            return _rows_result([text_column("content")], [["\n".join(lines)]])
+        rows = [
+            [None, None, None, "GlobalStats", None, None, None, 0, 0, 0],
+            [1, 0, None, "Result", None, None, outputs, None, None, None],
+        ]
+        return _rows_result(metadata.EXPLAIN, rows)
+
+    def _alter_sequence(self, session: Session, sql: str) -> QueryResult:
+        """ALTER SEQUENCE: rename, a new step, the comment, the order."""
+        found = _ALTER_SEQUENCE.match(sql)
+        if found is None:
+            raise errors.syntax_error("ALTER SEQUENCE: unexpected syntax.")
+        sequences = self._engine.sequences
+        key = _qualify(session, _named(found.group("name")))
+        sequence = sequences.get(key) if None not in key else None
+        if sequence is None:
+            if found.group("exists"):
+                return _status(_SUCCESS, DDL)
+            raise errors.object_not_found(f"Sequence '{key[2]}' does not exist or not authorized.")
+        action, rest = found.group("action").upper().split()[0], found.group("rest")
+        if action == "RENAME":
+            new = _qualify(session, _named(rest.strip()))
+            if not self._engine.has_schema(new[0], new[1]):
+                raise errors.object_not_found(
+                    f"Schema '{new[0]}.{new[1]}' does not exist or not authorized."
+                )
+            if sequences.get(new) is not None:
+                raise _already_exists(new[2])
+            sequences.rename(key, new)
+            return _status(_SUCCESS, DDL)
+        if action == "UNSET":
+            if rest.strip().upper() != "COMMENT":
+                raise errors.syntax_error("ALTER SEQUENCE ... UNSET takes COMMENT only.")
+            sequence.comment = None
+            return _status(_SUCCESS, DDL)
+        rest = rest if action == "SET" else f"INCREMENT {rest}"
+        changes = list(_SEQUENCE_SETTING.finditer(rest))
+        if not changes or _SEQUENCE_SETTING.sub("", rest).strip():
+            raise errors.syntax_error("ALTER SEQUENCE ... SET: unexpected syntax.")
+        for change in changes:
+            if change.group("step") is not None:
+                if int(change.group("step")) == 0:
+                    raise errors.syntax_error("A sequence's increment cannot be 0.")
+                # The next value stays; the new step counts from it.
+                sequence.increment = int(change.group("step"))
+            elif change.group("comment") is not None:
+                sequence.comment = change.group("comment").replace("''", "'")
+            else:
+                sequence.ordered = change.group("order").upper() == "ORDER"
+        return _status(_SUCCESS, DDL)
 
     def _alter_session(self, session: Session, statement: exp.Alter) -> QueryResult:
         for action in statement.args.get("actions") or []:
@@ -1310,6 +1533,43 @@ class Executor:
             raise _no_current("database", action)
         if needs_schema and session.schema is None:
             raise _no_current("schema", action)
+
+
+_EXPLAIN_USING = re.compile(r"\s*USING\s+(TABULAR|JSON|TEXT)\b", re.IGNORECASE)
+_ALTER_SEQUENCE = re.compile(
+    r"\s*SEQUENCE\s+(?P<exists>IF\s+EXISTS\s+)?(?P<name>.+?)\s+"
+    r"(?P<action>RENAME\s+TO|SET|UNSET|INCREMENT)\b(?P<rest>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_SEQUENCE_SETTING = re.compile(
+    r"\s*(?:INCREMENT\s+(?:BY\s+)?=?\s*(?P<step>-?\d+)"
+    r"|COMMENT\s*=\s*'(?P<comment>(?:[^']|'')*)'"
+    r"|(?P<order>NOORDER|ORDER)\b)",
+    re.IGNORECASE,
+)
+
+
+def _named(text: str) -> exp.Table:
+    """A name given as text, with Snowflake's casing applied."""
+    try:
+        table = exp.to_table(text, dialect=translate.SNOWFLAKE)
+    except sqlglot.errors.ParseError as exc:
+        raise errors.syntax_error(f"'{text}' is not a valid name.") from exc
+    return translate.normalize(table)
+
+
+def _next_value(sequence_id: str) -> exp.Expression:
+    return exp.Anonymous(this=NEXTVAL, expressions=[exp.Literal.string(sequence_id)])
+
+
+def _whole(node: exp.Expression | None, default: int) -> int:
+    """An integer written in a statement, or the default if it is not there."""
+    if node is None:
+        return default
+    try:
+        return int(node.sql())
+    except ValueError as exc:
+        raise errors.syntax_error(f"'{node.sql()}' is not an integer.") from exc
 
 
 # What the context functions answer about an account that is not there.

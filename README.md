@@ -80,10 +80,10 @@ append) models.
 | Dates and times | `DATEADD`, `DATEDIFF`, `DATE_TRUNC`, `LAST_DAY`, `ADD_MONTHS`, `MONTHS_BETWEEN`, `NEXT_DAY`, `*_FROM_PARTS`, `EXTRACT` and the `YEAR` ... `DAYOFWEEKISO` family, `INTERVAL` arithmetic, with a `DATE` staying a `DATE`; `TO_CHAR` and `TO_DATE` / `TO_TIME` / `TO_TIMESTAMP` with format models; `CONVERT_TIMEZONE`; dates and timestamps as text in the session's `*_OUTPUT_FORMAT`, read by its `*_INPUT_FORMAT`; `WEEK_START` and `WEEK_OF_YEAR_POLICY`; `TIMESTAMP_TZ` columns |
 | Functions | the conditional, numeric, bitwise, string, regular-expression, hashing, aggregate and window functions sqlglot translates, checked by `tests/conformance/functions.sql`; on top of them `BOOLAND` / `BOOLOR` / `BOOLXOR` / `BOOLNOT`, `HASH`, `GETBIT`, `WIDTH_BUCKET`, `HAVERSINE`, `HLL`, `RATIO_TO_REPORT`, `CONDITIONAL_TRUE_EVENT`, `SPLIT_TO_TABLE`, `STRTOK_SPLIT_TO_TABLE`, the `MAP_*` functions, `FROM DUAL` and the `CURRENT_*` context functions |
 | DML | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, with Snowflake's row-count result sets |
-| DDL | `CREATE` / `DROP` for databases, schemas, tables (also transient and temporary, `LIKE` and `CLONE`), views; `TRUNCATE`; `ALTER TABLE` / `VIEW` (rename, also into another schema; `SWAP WITH`; add / drop / rename / retype column; primary keys; comments); `COMMENT ON` |
-| Catalog | `SHOW` databases, schemas, objects, tables, views (with `TERSE`, `LIKE`, `STARTS WITH`, `LIMIT ... FROM`), columns, primary, unique and imported keys, session parameters; `DESCRIBE TABLE` / `VIEW`; `INFORMATION_SCHEMA` views `SCHEMATA`, `TABLES`, `VIEWS`, `COLUMNS` |
+| DDL | `CREATE` / `DROP` for databases, schemas, tables (also transient and temporary, `LIKE` and `CLONE`), views; `TRUNCATE`; `ALTER TABLE` / `VIEW` (rename, also into another schema; `SWAP WITH`; add / drop / rename / retype column; primary keys; comments); `COMMENT ON`; sequences (`CREATE` / `ALTER` / `DROP SEQUENCE`, `seq.NEXTVAL`, also as a column default) and `AUTOINCREMENT` / `IDENTITY` columns |
+| Catalog | `SHOW` databases, schemas, objects, tables, views (with `TERSE`, `LIKE`, `STARTS WITH`, `LIMIT ... FROM`), columns, primary, unique and imported keys, sequences, session parameters and variables; `DESCRIBE TABLE` / `VIEW`; `INFORMATION_SCHEMA` views `SCHEMATA`, `TABLES`, `VIEWS`, `COLUMNS` |
 | Access control | none: `GRANT` and `REVOKE` are accepted and ignored, `SHOW GRANTS` is empty |
-| Session | `USE`, `ALTER SESSION`, login session parameters, `BEGIN` / `COMMIT` / `ROLLBACK`, `CURRENT_*()` |
+| Session | `USE`, `ALTER SESSION`, login session parameters, `BEGIN` / `COMMIT` / `ROLLBACK`, `CURRENT_*()`; session variables: `SET`, `UNSET`, `$name`, `GETVARIABLE`, `IDENTIFIER(...)` and `TABLE($name)` |
 | Binding | client-side (pyformat) and positional `?` for numbers, text, booleans, dates, times, timestamps and binary; `executemany` as an array bind |
 | Results | Arrow for `fetch_pandas_all` / `get_result_batches`; large results in downloadable chunks |
 | Errors | Snowflake error codes and SQLSTATEs for the common failures |
@@ -127,8 +127,20 @@ they do on Snowflake.
   Snowflake's. `ROUND` and `TRUNC` take a scale that is a constant.
 - Not there: `CONNECT BY`, `MATCH_RECOGNIZE`, collations, `SOUNDEX`,
   `PARSE_URL`, `PARSE_IP`, `SYSTEM$TYPEOF`, `CONDITIONAL_CHANGE_EVENT`,
-  bitmap functions, sequences, session variables (`SET`), UDFs, procedures.
+  bitmap functions, UDFs, procedures.
   Each is refused with an error instead of running differently.
+- A sequence hands out `start`, `start + step`, ... with no gaps of its
+  own; Snowflake's may skip ahead between statements. A clone of a table
+  with an identity column shares the counter with the original instead of
+  getting its own. `TABLE(GETNEXTVAL(seq))` and `DESCRIBE SEQUENCE` are not
+  there, and a view that reads a sequence shows the emulator's own function
+  in its definition.
+- A session variable is written into the statement as a literal, so a view
+  created with `$name` in it keeps the value of that moment. The 16 KB limit
+  on a text variable is not enforced.
+- `EXPLAIN` compiles the statement and fails where Snowflake's would, but
+  the plan it returns is a stub of two rows (`GlobalStats`, `Result`):
+  Snowflake's plan describes an engine that is not here.
 - Column names are matched case-insensitively (`"id"` finds `ID`); table and
   view names are not.
 - A function that sqlglot models but Snowflake does not have (a handful of

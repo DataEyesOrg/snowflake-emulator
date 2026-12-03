@@ -20,7 +20,9 @@ from sqlglot import exp
 
 from sfemu import errors
 from sfemu.engine import FOREIGN_KEY, INTERNAL_DATABASES, PRIMARY_KEY, UNIQUE, Constraint, TableKey
+from sfemu.sequences import Sequences
 from sfemu.sql import semi
+from sfemu.sql.variables import Variables
 from sfemu.types import Column, fixed_column, text_column
 
 OWNER = "SYSADMIN"
@@ -93,6 +95,7 @@ def show(
     started: dt.datetime,
     constraints: dict[TableKey, list[Constraint]],
     column_kinds: ColumnKinds,
+    sequences: Sequences,
 ) -> Rows:
     """Answer a SHOW command for a session whose current namespace is given."""
     what = str(statement.name).upper()
@@ -105,10 +108,13 @@ def show(
     elif what in ("OBJECTS", "TABLES", "VIEWS"):
         scope = _scope(cursor, statement, database, schema, default="SCHEMA")
         columns, rows = _show_objects(cursor, what, terse, scope, started)
+    elif what == "SEQUENCES":
+        scope = _scope(cursor, statement, database, schema, default="SCHEMA")
+        columns, rows = _show_sequences(sequences, scope)
     elif what in ("COLUMNS", *_KEY_KINDS, "IMPORTED KEYS"):
         scope = _table_scope(cursor, statement, database, schema)
         if what == "COLUMNS":
-            return _show_columns(cursor, scope, column_kinds)
+            return _show_columns(cursor, scope, column_kinds, sequences)
         if what == "IMPORTED KEYS":
             return _show_imported_keys(cursor, scope, constraints, started)
         return _show_keys(cursor, scope, constraints, started, _KEY_KINDS[what])
@@ -144,6 +150,7 @@ def _show_columns(
     cursor: duckdb.DuckDBPyConnection,
     scope: tuple[str | None, str | None, str | None],
     column_kinds: ColumnKinds,
+    sequences: Sequences,
 ) -> Rows:
     where, params = _where(scope[0], scope[1])
     if scope[2] is not None:
@@ -166,12 +173,12 @@ def _show_columns(
             column,
             _type_json(type_name, precision, scale, nullable),
             "true" if nullable else "false",
-            default or "",
+            sequences.default_text(default)[0] or "",
             "COLUMN",
             "",
             comment or "",
             database,
-            "",
+            sequences.default_text(default)[1],
             None,
         ]
         for (database, schema, table, column, _i, default, nullable, comment, type_name,
@@ -313,6 +320,31 @@ def show_parameters(parameters: dict[str, Any], defaults: dict[str, Any], like: 
         )  # fmt: skip
         level = "" if key in defaults and value == default else "SESSION"
         rows.append([key, _parameter_text(value), _parameter_text(default), level, "", kind])
+    return columns, rows
+
+
+def show_variables(session_id: int, variables: Variables, like: str | None) -> Rows:
+    """SHOW VARIABLES: what the session SET."""
+    columns = _columns("session_id:n created_on:ts updated_on:ts name value type comment")
+    pattern = re.compile(_like_regex(like or "%"), re.IGNORECASE | re.DOTALL)
+    rows = [
+        [session_id, found.created, found.updated, name, found.text, found.kind, ""]
+        for name, found in sorted(variables.items())
+        if pattern.fullmatch(name)
+    ]
+    return columns, rows
+
+
+def _show_sequences(sequences: Sequences, scope: tuple[str | None, str | None]) -> Rows:
+    columns = _columns(
+        "created_on:ts name database_name schema_name next_value:n interval:n owner "
+        "owner_role_type comment ordered"
+    )
+    rows = [
+        [found.created, found.key[2], found.key[0], found.key[1], found.next, found.increment,
+         OWNER, "ROLE", found.comment or "", _yn(found.ordered)]
+        for found in sequences.listed(*scope)
+    ]  # fmt: skip
     return columns, rows
 
 
@@ -515,6 +547,7 @@ def describe(
     name: str,
     constraints: list[Constraint],
     column_kinds: ColumnKinds,
+    sequences: Sequences,
 ) -> Rows:
     """DESCRIBE TABLE or VIEW; the relation is known to exist."""
     primary_key = {c for k in constraints if k.kind == PRIMARY_KEY for c in k.columns}
@@ -536,7 +569,7 @@ def describe(
             _full_type(type_name, precision, scale),
             "COLUMN",
             _yn(nullable),
-            default,
+            sequences.default_text(default)[0] or sequences.default_text(default)[1] or None,
             _yn(column_name in primary_key),
             _yn(column_name in unique),
             None,
@@ -603,7 +636,9 @@ def _information_schema_views(
         "COLUMNS": f"""
             SELECT database_name AS "TABLE_CATALOG", schema_name AS "TABLE_SCHEMA",
                    table_name AS "TABLE_NAME", column_name AS "COLUMN_NAME",
-                   column_index AS "ORDINAL_POSITION", column_default AS "COLUMN_DEFAULT",
+                   column_index AS "ORDINAL_POSITION",
+                   CASE WHEN column_default NOT LIKE '%sf_nextval(%' THEN column_default END
+                       AS "COLUMN_DEFAULT",
                    CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END AS "IS_NULLABLE",
                    type_name AS "DATA_TYPE",
                    CASE type_name WHEN 'TEXT' THEN 16777216 WHEN 'BINARY' THEN 8388608 END
@@ -676,6 +711,10 @@ def _columns(spec: str) -> list[Column]:
 
 
 _TERSE = _columns("created_on:ts name kind database_name schema_name")
+EXPLAIN = _columns(
+    "step:n id:n parentOperators operation objects alias expressions partitionsTotal:n "
+    "partitionsAssigned:n bytesAssigned:n"
+)
 # SHOW GRANTS: always empty, as grants are accepted but not recorded.
 GRANTS = _columns(
     "created_on:ts privilege granted_on name granted_to grantee_name grant_option granted_by"

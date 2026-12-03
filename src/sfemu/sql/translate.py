@@ -33,6 +33,11 @@ def parse(sql: str) -> list[exp.Expression]:
     return statements
 
 
+def normalize(expression: exp.Expression) -> exp.Expression:
+    """Apply Snowflake's identifier casing to a name parsed on its own."""
+    return normalize_identifiers(expression, dialect=SNOWFLAKE)
+
+
 def tokens(sql: str) -> list[tuple[str, str]]:
     """(token type, text) pairs of a statement sqlglot could only keep as raw text."""
     try:

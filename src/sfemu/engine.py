@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import duckdb
 
 from sfemu import numbers, temporal, variant
+from sfemu.sequences import Sequences
 from sfemu.sql import functions
 
 DEFAULT_SCHEMA = "PUBLIC"
@@ -55,6 +56,8 @@ class Engine:
         temporal.install(self._root)
         numbers.install(self._root)
         functions.install(self._root)
+        self.sequences = Sequences()
+        self.sequences.install(self._root)
         # DuckDB keeps no creation times; every object is reported as created now.
         self.started = dt.datetime.now(dt.UTC).replace(microsecond=0)
         # Key constraints by table. Snowflake records them without enforcing
@@ -189,3 +192,4 @@ class Engine:
                 cursor.execute(f"DETACH {quote(name)}")
             finally:
                 cursor.close()
+        self.sequences.drop_namespace(name)

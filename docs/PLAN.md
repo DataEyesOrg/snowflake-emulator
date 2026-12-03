@@ -103,9 +103,22 @@ sqlglot, совместимый по протоколу с драйверами 
 differences»): исходное смещение `TIMESTAMP_TZ` и наносекунды (в DuckDB нет
 таких типов, нужна смена представления колонок), проверка типов элементов у
 структурных типов, `TWO_DIGIT_CENTURY_START`, `CONNECT BY`,
-`MATCH_RECOGNIZE`, collation. Найдено корпусом и относится к другим фазам:
-последовательности (`CREATE SEQUENCE`, `IDENTITY(start, step)`), переменные
-сессии (`SET` / `$var`), `EXPLAIN`, `SHOW FUNCTIONS`.
+`MATCH_RECOGNIZE`, collation.
+
+Найдено корпусом фазы 3 и сделано следом (`tests/test_variables.py`,
+`tests/test_sequences.py`, примеры из документации Snowflake):
+
+- [x] переменные сессии: `SET` (одна, несколько, из запроса, из бинда),
+      `UNSET`, `$name`, `GETVARIABLE`, `SHOW VARIABLES`; `IDENTIFIER(...)` и
+      `TABLE($name)` для имён таблиц и колонок (`sfemu/sql/variables.py`)
+- [x] последовательности: `CREATE` / `ALTER` / `DROP SEQUENCE`,
+      `SHOW SEQUENCES`, `seq.NEXTVAL` в запросах и как `DEFAULT`;
+      `AUTOINCREMENT` / `IDENTITY(start, step)`. Счётчики держит эмулятор, а
+      не DuckDB (`sfemu/sequences.py`)
+- [x] `EXPLAIN` (`TABULAR` / `JSON` / `TEXT`): оператор компилируется и не
+      выполняется, план — заглушка
+- [ ] `SHOW FUNCTIONS`, `DESCRIBE SEQUENCE`, `TABLE(GETNEXTVAL(seq))`,
+      `INFORMATION_SCHEMA.SEQUENCES`
 
 Фаза 0 пропущена и остаётся открытой: спайк на fakesnow не сделан, корпус
 conformance-тестов начат в фазе 3, но с настоящим аккаунтом ещё не сверен.

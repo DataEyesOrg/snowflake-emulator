@@ -13,6 +13,7 @@ import duckdb
 
 from sfemu import errors
 from sfemu.engine import DEFAULT_SCHEMA, Engine, quote
+from sfemu.sql.variables import Variables
 
 # Parameters drivers read from the login and query responses. UTC is a
 # deliberate deviation from Snowflake's America/Los_Angeles default.
@@ -69,6 +70,8 @@ class Session:
     # DuckDB temporary tables holding the results a statement read through
     # RESULT_SCAN; dropped before the session's next statement.
     scratch: list[str] = field(default_factory=list)
+    # What SET gave a value to, by name in upper case.
+    variables: Variables = field(default_factory=dict)
 
     def use(self, database: str | None, schema: str | None) -> None:
         """Point both the session and its DuckDB cursor at a database and schema."""
