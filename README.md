@@ -78,6 +78,7 @@ append) models.
 | Semi-structured | `VARIANT`, `OBJECT` and `ARRAY` columns and values; paths (`v:a.b[0]`, `v['a']`, `GET`, `GET_PATH`); `PARSE_JSON`, `TRY_PARSE_JSON`, `CHECK_JSON`, `TO_VARIANT`, `TO_JSON`, `TO_ARRAY`; `OBJECT_CONSTRUCT` (also `_KEEP_NULL` and `OBJECT_CONSTRUCT(*)`), `OBJECT_INSERT` / `DELETE` / `PICK` / `KEYS`, `OBJECT_AGG`; `ARRAY_CONSTRUCT`, `ARRAY_AGG` and the `ARRAY_*` functions; `FLATTEN` with `PATH`, `OUTER`, `RECURSIVE` and `MODE`; `TYPEOF`, `IS_*`, `AS_*`; the implicit conversion of a `VARIANT` compared with or used as a typed value |
 | Conversion | `TRY_CAST`, `TRY_TO_NUMBER` / `DECIMAL` / `DOUBLE` / `BOOLEAN` / `DATE` / `TIME` / `TIMESTAMP*` and their `TO_*` forms; numeric format models in `TO_CHAR` and `TO_NUMBER` (`'999,990.00'`, `'$99.0'`, `'TM9'`); `TO_TIMESTAMP` of text, of an epoch number and of a string of digits |
 | Dates and times | `DATEADD`, `DATEDIFF`, `DATE_TRUNC`, `LAST_DAY`, `ADD_MONTHS`, `MONTHS_BETWEEN`, `NEXT_DAY`, `*_FROM_PARTS`, `EXTRACT` and the `YEAR` ... `DAYOFWEEKISO` family, `INTERVAL` arithmetic, with a `DATE` staying a `DATE`; `TO_CHAR` and `TO_DATE` / `TO_TIME` / `TO_TIMESTAMP` with format models; `CONVERT_TIMEZONE`; dates and timestamps as text in the session's `*_OUTPUT_FORMAT`, read by its `*_INPUT_FORMAT`; `WEEK_START` and `WEEK_OF_YEAR_POLICY`; `TIMESTAMP_TZ` columns |
+| Functions | the conditional, numeric, bitwise, string, regular-expression, hashing, aggregate and window functions sqlglot translates, checked by `tests/conformance/functions.sql`; on top of them `BOOLAND` / `BOOLOR` / `BOOLXOR` / `BOOLNOT`, `HASH`, `GETBIT`, `WIDTH_BUCKET`, `HAVERSINE`, `HLL`, `RATIO_TO_REPORT`, `CONDITIONAL_TRUE_EVENT`, `SPLIT_TO_TABLE`, `STRTOK_SPLIT_TO_TABLE`, the `MAP_*` functions, `FROM DUAL` and the `CURRENT_*` context functions |
 | DML | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, with Snowflake's row-count result sets |
 | DDL | `CREATE` / `DROP` for databases, schemas, tables (also transient and temporary, `LIKE` and `CLONE`), views; `TRUNCATE`; `ALTER TABLE` / `VIEW` (rename, also into another schema; `SWAP WITH`; add / drop / rename / retype column; primary keys; comments); `COMMENT ON` |
 | Catalog | `SHOW` databases, schemas, objects, tables, views (with `TERSE`, `LIKE`, `STARTS WITH`, `LIMIT ... FROM`), columns, primary, unique and imported keys, session parameters; `DESCRIBE TABLE` / `VIEW`; `INFORMATION_SCHEMA` views `SCHEMATA`, `TABLES`, `VIEWS`, `COLUMNS` |
@@ -116,8 +117,18 @@ they do on Snowflake.
   comes back as `10:00 +00:00` in a UTC session. For the same reason
   `CONVERT_TIMEZONE` with two arguments returns the target zone's wall clock
   as a `TIMESTAMP_NTZ`.
-- Integer types are `NUMBER(38, 0)`, but an integer literal is still a DuckDB
-  integer, so arithmetic on literals alone can overflow (`2147483647 + 1`).
+- Integer types are `NUMBER(38, 0)`. Arithmetic of whole numbers written
+  out is done before DuckDB sees it, so `2147483647 + 1` does not overflow;
+  an integer DuckDB computes itself (`COUNT(*)`, `SEQ4()`) is still 64-bit.
+- Division and `AVG` give a `FLOAT` where Snowflake gives a `NUMBER` with
+  six more decimals: `1 / 3` is `0.3333333333333333`, not `0.333333`. A
+  `FLOAT` as text keeps DuckDB's form (`1.0`, not `1`).
+- `HASH` is stable and tells values apart, but its values are not
+  Snowflake's. `ROUND` and `TRUNC` take a scale that is a constant.
+- Not there: `CONNECT BY`, `MATCH_RECOGNIZE`, collations, `SOUNDEX`,
+  `PARSE_URL`, `PARSE_IP`, `SYSTEM$TYPEOF`, `CONDITIONAL_CHANGE_EVENT`,
+  bitmap functions, sequences, session variables (`SET`), UDFs, procedures.
+  Each is refused with an error instead of running differently.
 - Column names are matched case-insensitively (`"id"` finds `ID`); table and
   view names are not.
 - A function that sqlglot models but Snowflake does not have (a handful of
@@ -176,9 +187,11 @@ Dates and conversions:
   in a format stands for itself. A format must be a literal.
 - Numeric formats in `TO_CHAR` and `TO_NUMBER` know `9`, `0`, `.` / `D`,
   `,` / `G`, `$`, `S`, `MI`, `B`, `X`, `FM`, literals around the number,
-  `TM` / `TM9` / `TME` and `|` between alternatives. Exponents (`EE`), `%`,
-  `FX` and `TM9(...)` with parameters are refused. A fraction is rounded
-  half up. They run row by row in Python.
+  `TM` / `TM9` / `TME`, the exponents `EE` ... `EEEEEEE`, `%` and `|`
+  between alternatives. `FX` and `TM9(...)` with parameters are refused. A
+  fraction is rounded half up. The blanks an exponent format pads with are
+  this emulator's reading of the rules, not checked against Snowflake.
+  Formats run row by row in Python.
 - Not supported: `TRY_TO_BINARY`.
 
 Semi-structured data:
@@ -191,7 +204,10 @@ Semi-structured data:
   is reported as `VARIANT`. Nothing checks the values: an `OBJECT` can be
   inserted into an `ARRAY` column.
 - Structured types (`ARRAY(NUMBER)`, `OBJECT(a INT)`, `MAP(...)`) are
-  accepted and kept as a plain `ARRAY` or `OBJECT`.
+  accepted and kept as a plain `ARRAY` or `OBJECT`, a `MAP` as an `OBJECT`:
+  the catalog shows them so, and the types of the elements are not
+  enforced. The `MAP_*` functions work on them. `NOT NULL` inside such a
+  type is a syntax error.
 - Arithmetic, `SUM` and `AVG` on a `VARIANT` give a `FLOAT`. `MIN` and `MAX`
   of a `VARIANT` compare the values as text.
 - A value put into a `VARIANT` keeps no type of its own beyond JSON's: a date

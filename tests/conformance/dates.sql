@@ -201,5 +201,8 @@ select to_time('04:01 PM'), to_time('04:01:07 AM'), '07:57:01.123 AM'::time, to_
 select to_timestamp(column1) from values ('2013-04-05'), ('1487654321'), ('12/17/1980') order by 1;
 --> [["1980-12-17T00:00:00"], ["2013-04-05T00:00:00"], ["2017-02-21T05:18:41"]]
 
+select d + n, d - n, n + d, d + 1, d - d, timestamp_from_parts(2024, n, n, n, n, n) from (select '2024-01-15'::date d, 2::number n);
+--> [["2024-01-17", "2024-01-13", "2024-01-17", "2024-01-16", 0, "2024-02-02T02:02:02"]]
+
 select dayofweek('2017-01-01'::date), week('2017-01-01'::date), weekiso('2017-01-01'::date), yearofweek('2017-01-01'::date), yearofweekiso('2017-01-01'::date), date_trunc('week', '2017-01-01'::date), last_day('2017-01-04'::date, 'week'), datediff('week', '2017-01-01', '2017-12-30'::date);
 --> [[0, 52, 52, 2016, 2016, "2016-12-26", "2017-01-08", 52]]

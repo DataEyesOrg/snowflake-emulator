@@ -4,11 +4,11 @@ A model is read once into a :class:`Model`. Printing and parsing a value with
 it are Python functions DuckDB calls per row, registered in ``memory.main``
 next to the macros of :mod:`sfemu.variant`.
 
-What is modelled: the fixed-position elements ``9 0 . D , G $ S MI B X`` with
-``FM`` and literals around the number, alternatives for parsing (``|``), and
-the text-minimal ``TM``, ``TM9`` and ``TME``. Exponents (``EE``), ``%``,
-``FX`` and the parameters of ``TM9(...)`` are not; :func:`model` raises
-``ValueError`` for them, which the statement rewriter turns into an
+What is modelled: the fixed-position elements ``9 0 . D , G $ S MI B X``, the
+exponents ``EE`` to ``EEEEEEE`` and ``%``, with ``FM`` and literals around the
+number, alternatives for parsing (``|``), and the text-minimal ``TM``, ``TM9``
+and ``TME``. ``FX`` and the parameters of ``TM9(...)`` are not; :func:`model`
+raises ``ValueError`` for them, which the statement rewriter turns into an
 unsupported-feature error before any row is read.
 """
 
@@ -40,6 +40,8 @@ class Model:
     compact: bool = False  # FM
     sign: str = ""  # S or MI
     sign_last: bool = False
+    exponent: str = ""  # EE to EEEEEEE, in the case it was written in
+    percent: bool = False  # the number is shown multiplied by 100
     alternatives: tuple[Model, ...] = field(default=())
 
     @property
@@ -86,6 +88,19 @@ def model(text: str) -> Model:
             element()
             found["minimal"] = text[position : position + len(name)]
             position += len(name)
+        elif rest.startswith("EE"):
+            length = len(rest) - len(rest.lstrip("E"))
+            if length > 7 or found.get("exponent") or not started or found.get("minimal"):
+                raise ValueError(f"format '{text}'")
+            found["exponent"] = text[position : position + length]
+            ended = True  # no digit follows the exponent
+            position += length
+        elif char == "%":
+            if found.get("percent"):
+                raise ValueError(f"format '{text}'")
+            found["percent"] = True
+            literal(char)
+            position += 1
         elif rest.startswith("MI") or char in "Ss":
             if found.get("sign"):
                 raise ValueError(f"two signs in format '{text}'")
@@ -123,7 +138,9 @@ def model(text: str) -> Model:
         raise ValueError(f"no digits in format '{text}'")
     if result.hexadecimal and (result.fraction or result.point or "9" in result.integer):
         raise ValueError(f"format '{text}'")
-    if result.minimal and (result.fraction or result.point or result.dollar or result.sign):
+    if result.hexadecimal and result.exponent:
+        raise ValueError(f"format '{text}'")
+    if result.minimal and (result.fraction or result.point):
         raise ValueError(f"format '{text}'")
     return result
 
@@ -143,8 +160,11 @@ def to_text(value: str, pattern: str) -> str:
     """A number, given as its text, printed by a format model."""
     spec = model(pattern)
     number = Decimal(value)
+    if spec.percent:
+        # 0.25 is 25%, not 25.00%.
+        number = Decimal(format((number * 100).normalize(), "f"))
     if spec.minimal:
-        return spec.before + _minimal(number, spec.minimal) + spec.after
+        return spec.before + _signed_minimal(number, spec) + spec.after
     body = _hexadecimal(number, spec) if spec.hexadecimal else _fixed(number, spec)
     return spec.before + (body.strip(" ") if spec.compact else body) + spec.after
 
@@ -164,9 +184,41 @@ def _minimal(number: Decimal, name: str) -> str:
     return positional if len(positional) <= len(scientific) else scientific
 
 
+def _signed_minimal(number: Decimal, spec: Model) -> str:
+    """A text-minimal number with the ``$``, ``B``, ``S`` and ``MI`` it may have."""
+    if spec.blank_zero and not number:
+        return " "
+    body = ("$" if spec.dollar else "") + _minimal(abs(number), spec.minimal)
+    minus = "-" if number < 0 else ""
+    if not spec.sign:
+        return minus + body
+    mark = minus or ("+" if spec.sign == "S" else " ")
+    return body + mark if spec.sign_last else mark + body
+
+
+def _exponent(power: int, element: str) -> str:
+    """The exponent as an element prints it: E3 for EE, E+03 for EEEE."""
+    letter = element[0]
+    if len(element) == 2:
+        return f"{letter}{power}"
+    digits = str(abs(power)).rjust(len(element) - 2, "0")
+    if len(digits) > len(element) - 2:
+        digits = "#" * (len(element) - 2)
+    return f"{letter}{'-' if power < 0 else '+'}{digits}"
+
+
 def _fixed(number: Decimal, spec: Model) -> str:
     places = len(spec.fraction)
-    rounded = abs(number).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+    unit = Decimal(1).scaleb(-places)
+    suffix = ""
+    if spec.exponent:
+        # One digit before the point, the rest of the size in the exponent.
+        power = number.adjusted() if number else 0
+        if abs(number.scaleb(-power)).quantize(unit, rounding=ROUND_HALF_UP) >= 10:
+            power += 1  # 9.996 rounds up to 10.00
+        number = number.scaleb(-power)
+        suffix = _exponent(power, spec.exponent)
+    rounded = abs(number).quantize(unit, rounding=ROUND_HALF_UP)
     whole, _, part = format(rounded, "f").partition(".")
     negative = number < 0 and rounded != 0
     positions = [c for c in spec.integer if c != ","]
@@ -194,9 +246,13 @@ def _fixed(number: Decimal, spec: Model) -> str:
         # Zeros that end the fraction are blanks, up to the last 0 element.
         kept = max(spec.fraction.rfind("0") + 1, len(part.rstrip("0")))
         tail = "#" * places if overflow else part[:kept].ljust(places)
-        body += "." + tail
+        if suffix:
+            # No blanks between the digits and the exponent, and no point left alone.
+            tail = tail.rstrip(" ")
+        body += "." + tail if tail or not suffix else ""
+    body += suffix
     lead = "$" if spec.dollar else ""
-    width = len(spec.integer) + len(lead)
+    width = len(spec.integer) + len(lead) + len(suffix)
     if spec.point or spec.fraction:
         width += 1 + places
     minus = "-" if negative else ""
@@ -240,6 +296,8 @@ def to_number(text: str, pattern: str) -> str:
     spec = model(pattern)
     for candidate in (spec, *spec.alternatives):
         found = _parse(text, candidate)
+        if found is not None and candidate.percent:
+            return format(Decimal(found) / 100, "f")
         if found is not None:
             return found
     raise ValueError(f"Numeric value '{text}' is not recognized")
@@ -250,11 +308,6 @@ def _parse(text: str, spec: Model) -> str | None:
     if not rest.startswith(spec.before.strip()) or not rest.endswith(spec.after.strip()):
         return None
     rest = rest[len(spec.before.strip()) : len(rest) - len(spec.after.strip())].strip()
-    if spec.minimal:
-        try:
-            return format(Decimal(rest), "f")
-        except InvalidOperation:
-            return None
     sign = ""
     if spec.sign_last and rest[-1:] in ("-", "+"):
         sign, rest = rest[-1], rest[:-1].rstrip()
@@ -264,6 +317,25 @@ def _parse(text: str, spec: Model) -> str | None:
         if not rest.startswith("$"):
             return None
         rest = rest[1:]
+    minus = "-" if sign == "-" else ""
+    if spec.minimal:
+        # TM9 reads no exponent and TME nothing but one; TM reads both.
+        scientific = "E" in rest.upper()
+        if spec.minimal.upper() != "TM" and scientific != (spec.minimal.upper() == "TME"):
+            return None
+        if not re.fullmatch(r"[0-9]*\.?[0-9]*([Ee][+-]?[0-9]+)?", rest):
+            return None
+        try:
+            return minus + format(Decimal(rest), "f")
+        except InvalidOperation:
+            return None
+    power = 0
+    if spec.exponent:
+        # Whatever the element, an exponent of one to three digits is read.
+        rest, letter, written = rest.upper().partition("E")
+        if letter and not re.fullmatch(r"[+-]?[0-9]{1,3}", written):
+            return None
+        power = int(written) if letter else 0
     if spec.hexadecimal:
         if not re.fullmatch(r"[0-9A-Fa-f]+", rest) or len(rest) > len(spec.integer):
             return None
@@ -280,7 +352,8 @@ def _parse(text: str, spec: Model) -> str | None:
     required = len(places) - places.find("0") if "0" in places else 0
     if not required <= len(whole) <= len(places) or len(part) > len(spec.fraction):
         return None
-    return ("-" if sign == "-" else "") + (whole or "0") + ("." + part if part else "")
+    found = (whole or "0") + ("." + part if part else "")
+    return minus + (format(Decimal(found).scaleb(power), "f") if power else found)
 
 
 def _grouped(whole: str, elements: str) -> bool:

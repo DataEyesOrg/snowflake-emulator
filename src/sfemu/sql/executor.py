@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import datetime as dt
+import json
 import threading
 import uuid
 import warnings
@@ -39,7 +40,7 @@ from sfemu.engine import (
 )
 from sfemu.errors import SnowflakeError
 from sfemu.session import DEFAULT_PARAMETERS, Session
-from sfemu.sql import metadata, semi, translate
+from sfemu.sql import functions, metadata, semi, translate
 from sfemu.types import Column, column_from_duckdb, encode_value, fixed_column, text_column
 
 # Statement type ids as Snowflake reports them. Drivers classify by family
@@ -627,6 +628,7 @@ class Executor:
         self, session: Session, statement: exp.Expression, creating: exp.Table | None = None
     ) -> None:
         """Everything that must hold before a statement may reach DuckDB."""
+        functions.drop_dual(statement)
         self._require_namespace(session, statement)
         _resolve_last_query_id(session, statement)
         translate.check_supported(statement)
@@ -1310,6 +1312,13 @@ class Executor:
             raise _no_current("schema", action)
 
 
+# What the context functions answer about an account that is not there.
+_ORGANIZATION = "SFEMU"
+_REGION = "LOCAL"
+_CLIENT = "sfemu"
+_ADDRESS = "127.0.0.1"
+
+
 def _resolve_context_functions(session: Session, statement: exp.Expression) -> None:
     """Replace CURRENT_DATABASE() and friends with this session's values."""
     values: dict[type[exp.Expression], Any] = {
@@ -1320,6 +1329,17 @@ def _resolve_context_functions(session: Session, statement: exp.Expression) -> N
         exp.CurrentUser: session.user,
         exp.CurrentAccount: session.account,
         exp.CurrentSession: str(session.id),
+        exp.CurrentAccountName: session.account,
+        exp.CurrentOrganizationName: _ORGANIZATION,
+        exp.CurrentRegion: _REGION,
+        exp.CurrentClient: _CLIENT,
+        exp.CurrentIpAddress: _ADDRESS,
+        exp.CurrentTransaction: None,
+        exp.CurrentSchemas: json.dumps(
+            [f"{session.database}.{session.schema}"] if session.schema else []
+        ),
+        exp.CurrentAvailableRoles: json.dumps([session.role] if session.role else []),
+        exp.CurrentSecondaryRoles: json.dumps({"roles": "", "value": ""}),
     }
     for node in list(statement.find_all(*values)):
         value = values[type(node)]

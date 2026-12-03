@@ -230,7 +230,6 @@ def test_create_or_replace_schema(conn):
     "sql",
     [
         "select list_value(1, 2)",  # a DuckDB function
-        "select hash(1)",  # exists on both sides, with different results
         "select * from range(3)",
         "select * from unnest([1, 2])",
         "select * from duckdb_tables()",
@@ -329,3 +328,20 @@ def test_integer_types_are_number_38_0(conn, name):
     column = cur.description[0]
     assert (column.precision, column.scale) == (38, 0)
     assert cur.execute(f"select 3000000000::{name}").fetchone() == (3000000000,)
+
+
+def test_context_functions_answer_for_the_session(conn):
+    cur = conn.cursor()
+    cur.execute(
+        "select current_account_name(), current_schemas(), current_available_roles(), "
+        "current_transaction(), current_region() is not null, current_client() is not null, "
+        "current_ip_address() is not null, current_organization_name() is not null"
+    )
+    account, schemas, roles, transaction, *known = cur.fetchone()
+    cur.execute("select current_account(), current_database(), current_schema(), current_role()")
+    same_account, database, schema, role = cur.fetchone()
+    assert account == same_account
+    assert json.loads(schemas) == [f"{database}.{schema}"]
+    assert json.loads(roles) == ([role] if role else [])
+    assert transaction is None
+    assert known == [True] * 4

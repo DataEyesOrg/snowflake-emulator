@@ -244,9 +244,9 @@ def test_a_format_may_be_literals_joined_together(cur):
 @pytest.mark.parametrize(
     ("sql", "feature"),
     [
-        ("select to_char(n, '9.99EEEE') from e", "TO_CHAR with the format '9.99EEEE'"),
+        ("select to_char(n, 'FX999') from e", "TO_CHAR with the format 'FX999'"),
         ("select to_char(d, s) from e", "TO_CHAR with a format that is not a string literal"),
-        ("select to_number('12%', '99%')", "TO_NUMBER with the format '99%'"),
+        ("select to_number('12', 'TM9(6,3)')", "TO_NUMBER with the format 'TM9(6,3)'"),
         ("select to_number(s, s) from e", "TO_NUMBER with a format that is not a string literal"),
     ],
 )

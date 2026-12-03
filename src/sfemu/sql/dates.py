@@ -26,7 +26,7 @@ from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.time import format_time
 
 from sfemu import errors, numbers, temporal
-from sfemu.sql import semi
+from sfemu.sql import functions, semi
 
 DATE, TIME, TIMESTAMP = semi.DATE, semi.TIME, semi.TIMESTAMP
 LTZ, TZ = semi.TIMESTAMP_LTZ, semi.TIMESTAMP_TZ
@@ -319,6 +319,12 @@ def _interval(rewriter: _Rewriter, node: exp.Interval) -> bool:
 
 
 def _arithmetic(rewriter: _Rewriter, node: exp.Expression) -> bool:
+    # A date and a number of days: DuckDB adds an integer and no NUMBER.
+    for day, days in ((node.this, node.expression), (node.expression, node.this)):
+        if rewriter.kind(day) == DATE and rewriter.kind(days) == semi.NUMBER:
+            if day is node.expression and isinstance(node, exp.Sub):
+                continue  # a number less a date is nothing
+            semi.swap(days, lambda v=days: semi.marked(functions.whole(v, "INTEGER"), semi.NUMBER))
     if rewriter.kind(node) == DATE and isinstance(node.this, exp.Interval) != isinstance(
         node.expression, exp.Interval
     ):

@@ -8,7 +8,7 @@ from sqlglot.errors import ParseError, TokenError
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
 from sfemu import errors
-from sfemu.sql import dates, positional, semi
+from sfemu.sql import dates, functions, positional, semi
 
 SNOWFLAKE = "snowflake"
 DUCKDB = "duckdb"
@@ -76,8 +76,12 @@ def compile(
     """
     statement = statement.copy()  # keep Snowflake's types in the caller's tree
     positional.rewrite(statement, lookup)
+    functions.rewrite(statement)
     kinds = semi.rewrite(statement, lookup, formats)
+    functions.coerce(statement)
     for data_type in list(statement.find_all(exp.DataType)):
+        if data_type.meta.get(functions.RAW):
+            continue  # the emulator's own, and meant as written
         if data_type.this in _INTEGER_TYPES:
             data_type.replace(exp.DataType.build("DECIMAL(38, 0)"))
         elif data_type.this in _SEMI_STRUCTURED_TYPES:
@@ -124,7 +128,7 @@ def relations(statement: exp.Expression) -> list[exp.Table]:
 
 
 # Functions sqlglot has no model for that the rewrites answer.
-_ANSWERED = semi.FUNCTIONS | dates.FUNCTIONS
+_ANSWERED = semi.FUNCTIONS | dates.FUNCTIONS | functions.FUNCTIONS
 
 
 def check_supported(statement: exp.Expression) -> None:
@@ -144,8 +148,10 @@ def check_supported(statement: exp.Expression) -> None:
         if isinstance(node, exp.Anonymous):
             # A function sqlglot has no Snowflake model for goes to DuckDB by
             # name: at best a DuckDB function (list_value), at worst a
-            # same-named one with other semantics (hash).
+            # same-named one with other semantics.
             raise errors.unsupported(f"function {node.name.upper()}")
+        if isinstance(node, exp.Table) and isinstance(node.this, functions.TABLE_FUNCTIONS):
+            continue
         if isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier):
             raise errors.unsupported(f"table function {_callable_name(node.this)}")
         if isinstance(node, exp.Unnest | exp.ReadCSV):

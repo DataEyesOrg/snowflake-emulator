@@ -58,6 +58,14 @@ select try_to_date('2024-01-15'), try_to_date('2024-02-30'), try_to_date('bad');
 select try_to_date('15/01/2024', 'DD/MM/YYYY'), try_to_date('2024-01-15', 'DD/MM/YYYY');
 --> [["2024-01-15", null]]
 
+-- Exponents and percent in a numeric format. The elements are Snowflake's;
+-- the blanks around the digits are this emulator's reading of its rules.
+select trim(to_char(1234, '9D999EE')), trim(to_char(1234, '9.999EEEE')), trim(to_char(0.00012, '9.99eee')), trim(to_char(-1234, '9.9EE')), to_char(0.25, 'TM9%'), trim(to_char(0.25, '99%')), to_char(12, '$TM9'), to_char(-12, 'TM9MI');
+--> [["1.234E3", "1.234E+03", "1.2e-4", "-1.2E3", "25%", "25%", "$12", "12-"]]
+
+select to_number('1.234E3', '9.999EE'), to_number('1.234e-2', '9.999EEEE', 10, 5), to_number('25%', '99%', 10, 2), to_number('1e3', 'TME'), try_to_number('1e3', 'TM9'), try_to_number('12', 'TME'), to_number('-12', 'TM'), to_number('$12', '$TM9');
+--> [[1234, 0.01234, 0.25, 1000, null, null, -12, 12]]
+
 select try_to_timestamp('2024-01-15 10:20:30'), try_to_timestamp('nope');
 --> [["2024-01-15T10:20:30", null]]
 

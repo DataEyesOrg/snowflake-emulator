@@ -689,7 +689,11 @@ class _Rewriter:
     def _range(self, node: exp.GenerateSeries) -> None:
         if not node.args.get("is_end_exclusive"):
             return  # not ARRAY_GENERATE_RANGE
-        bounds = [node.args[key] for key in ("start", "end", "step") if node.args.get(key)]
+        bounds = [
+            functions.whole(node.args[key])
+            for key in ("start", "end", "step")
+            if node.args.get(key)
+        ]
         swap(
             node,
             lambda: marked(
@@ -889,4 +893,4 @@ def cte(node: exp.Expression, name: str) -> exp.Expression | None:
 
 # The rules for dates and times. They build on what is defined above, so the
 # module can only be imported once all of it exists.
-from sfemu.sql import dates  # noqa: E402
+from sfemu.sql import dates, functions  # noqa: E402
