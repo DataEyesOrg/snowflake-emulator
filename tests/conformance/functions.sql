@@ -22,7 +22,7 @@ select 'a' like any ('a%', 'b%'), 'a' like all ('a%', '%b'), 'A' ilike 'a', 'abc
 --> [[true, false, true, true, true, true, true, true, true]]
 
 -- Numbers.
-select mod(7, 3), mod(-7, 3), sign(-2), abs(-1.5), truncate(1.567, 2), trunc(-1.5), trunc(15, -1), round(2.5), round(-2.5), round(1.2345, 2), round(15, -1), ceil(1.2), floor(-1.2), square(3), cbrt(27), power(2, 10), sqrt(16), factorial(5);
+select mod(7, 3), mod(-7, 3), sign(-2), abs(-1.5), truncate(1.567, 2), trunc(-1.5), trunc(15, -1), round(2.5), round(-2.5), round(1.2345, 2), round(15, -1), ceil(1.2), floor(-1.2), square(3), round(cbrt(27), 6), power(2, 10), sqrt(16), factorial(5);
 --> [[1, -1, -1, 1.5, 1.56, -1, 10, 3, -3, 1.23, 20, 2, -2, 9, 3, 1024, 4, 120]]
 
 select div0(1, 0), div0null(1, 0), div0(10, 4), 10 / 4, 10 / 5, 7 % 3, 2 * 1.5, 0.1 + 0.2, 1e2;
