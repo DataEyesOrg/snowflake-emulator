@@ -623,7 +623,7 @@ def _compared(rewriter: _Rewriter, node: exp.Expression) -> bool:
 
 
 def _insert(rewriter: _Rewriter, node: exp.Insert) -> bool:
-    """Text put into a column of dates or times, likewise."""
+    """Text put into a column of dates or times, likewise; a VARIANT into a typed column."""
     target = node.this
     table = target.this if isinstance(target, exp.Schema) else target
     kinds = rewriter.table_kinds(table) if isinstance(table, exp.Table) else None
@@ -641,6 +641,11 @@ def _insert(rewriter: _Rewriter, node: exp.Insert) -> bool:
         for name, value in zip(names, list(row), strict=False):
             kind = kinds.get(name)
             inner = value.this if isinstance(value, exp.Alias) else value
+            if rewriter.kind(inner) in semi.SEMI and kind is not None and kind not in semi.SEMI:
+                # A VARIANT put into a typed column gives its value, not its JSON
+                # text: a string arrives without its quotes.
+                semi.swap(inner, lambda v=inner: semi.text(v))
+                continue
             if kind not in _INPUT_FORMATS or rewriter.kind(inner) != semi.TEXT:
                 continue
             if not _direct(rewriter, inner, kind):

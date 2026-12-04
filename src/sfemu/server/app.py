@@ -33,10 +33,12 @@ log = logging.getLogger("sfemu")
 SERVER_VERSION = "9.0.0"
 _TOKEN = re.compile(r'Snowflake Token="([^"]*)"')
 _HOUR = 3600
+# The header drivers send a file's SHA-256 in, and compare with to skip an upload.
+_DIGEST = "x-goog-meta-sfc-digest"
 
 
-def create_app(*, auto_create: bool = True) -> Starlette:
-    engine = Engine()
+def create_app(*, auto_create: bool = True, stage_directory: str | None = None) -> Starlette:
+    engine = Engine(stage_directory)
     sessions = SessionManager(engine, auto_create=auto_create)
     executor = Executor(engine)
     results = executor.results
@@ -60,6 +62,10 @@ def create_app(*, auto_create: bool = True) -> Starlette:
             warehouse=_object_name(query.get("warehouse")),
             role=_object_name(query.get("roleName")),
             parameters=parameters if isinstance(parameters, dict) else None,
+            client=(
+                str(data.get("CLIENT_APP_ID") or ""),
+                str(data.get("CLIENT_APP_VERSION") or ""),
+            ),
         )
         log.info("login user=%s session=%s", session.user, session.id)
         return _ok(
@@ -153,6 +159,35 @@ def create_app(*, auto_create: bool = True) -> Starlette:
             }
         )
 
+    async def staged_file(request: Request) -> Response:
+        """A file of a stage, as the object of a bucket: see sfemu.stages."""
+        stages = engine.stages
+        allowed = (
+            request.headers.get("authorization") == f"Bearer {stages.access_token}"
+            or request.query_params.get("token") == stages.access_token
+        )
+        if not allowed:
+            return Response(status_code=401)
+        stage = stages.by_id(request.path_params["stage_id"])
+        name = request.path_params["name"]
+        if stage is None:
+            return Response(status_code=404)
+        if request.method == "PUT":
+            data = await request.body()
+            digest = request.headers.get(_DIGEST)
+            await run_in_threadpool(stages.write, stage, name, data, digest)
+            return Response(status_code=200)
+        staged = stage.files.get(name)
+        if staged is None:
+            return Response(status_code=404)
+        headers = {"Content-Length": str(staged.size)}
+        if staged.digest:
+            headers[_DIGEST] = staged.digest
+        if request.method == "HEAD":
+            return Response(status_code=200, headers=headers)
+        data = await run_in_threadpool(staged.stored.read_bytes)
+        return Response(data, media_type="application/octet-stream", headers=headers)
+
     async def acknowledge(request: Request) -> JSONResponse:
         return _ok(None)
 
@@ -196,6 +231,7 @@ def create_app(*, auto_create: bool = True) -> Starlette:
             Route("/session/heartbeat", acknowledge, methods=["GET", "POST"]),
             Route("/telemetry/send", acknowledge, methods=["POST"]),
             Route("/results/{query_id}/{index:int}", result_chunk, methods=["GET"]),
+            Route("/stages/{stage_id}/{name:path}", staged_file, methods=["GET", "HEAD", "PUT"]),
             Route("/health", health, methods=["GET"]),
         ],
         exception_handlers={SnowflakeError: on_snowflake_error},
@@ -276,6 +312,17 @@ def _query_data(request: Request, session: Session, result: QueryResult) -> dict
         "sendResultTime": int(time.time() * 1000),
         "queryAbortsAfterSecs": 0,
     }
+    if result.transfer is not None:
+        # A PUT or a GET: the driver moves the files, and is told here where to.
+        base = str(request.base_url).rstrip("/")
+        data.update(result.transfer)
+        info = dict(result.transfer["stageInfo"])
+        info["endPoint"] = f"{base}/stages"
+        if info["presignedUrl"]:
+            info["presignedUrl"] = base + info["presignedUrl"]
+        data["stageInfo"] = info
+        if "presignedUrls" in data:
+            data["presignedUrls"] = [base + path for path in data["presignedUrls"]]
     if result.arrow is not None:
         data["queryResultFormat"] = "arrow"
         data["rowsetBase64"] = base64.b64encode(result.arrow).decode()

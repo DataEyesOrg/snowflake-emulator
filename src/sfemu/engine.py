@@ -14,8 +14,10 @@ from dataclasses import dataclass, field
 import duckdb
 
 from sfemu import numbers, temporal, variant
+from sfemu.files import FileFormats
 from sfemu.sequences import Sequences
 from sfemu.sql import functions
+from sfemu.stages import Stages
 
 DEFAULT_SCHEMA = "PUBLIC"
 # DuckDB's own catalogs, never visible as Snowflake databases.
@@ -46,7 +48,7 @@ class Constraint:
 
 
 class Engine:
-    def __init__(self) -> None:
+    def __init__(self, stage_directory: str | None = None) -> None:
         # SQL sent by a client must never reach the server's files or network:
         # this turns off read_csv, COPY, ATTACH of a file, extension installs.
         # It cannot be switched back on while the database is running.
@@ -58,6 +60,13 @@ class Engine:
         functions.install(self._root)
         self.sequences = Sequences()
         self.sequences.install(self._root)
+        # Where the files of the stages are kept: a directory of its own, gone
+        # with the emulator, unless one is given.
+        self.stages = Stages(stage_directory)
+        self.file_formats = FileFormats()
+        # The files COPY INTO has loaded into each table: (stage id, file name)
+        # to the file's MD5. A file loaded once is not loaded again.
+        self.loaded: dict[TableKey, dict[tuple[str, str], str]] = {}
         # DuckDB keeps no creation times; every object is reported as created now.
         self.started = dt.datetime.now(dt.UTC).replace(microsecond=0)
         # Key constraints by table. Snowflake records them without enforcing
@@ -100,6 +109,14 @@ class Engine:
         """A table or view is gone, and what is kept about it goes with it."""
         self.constraints.pop(table, None)
         self.column_kinds.pop(table, None)
+        self.stages.drop_table(table)
+        self.loaded.pop(table, None)
+
+    def forget_namespace(self, database: str, schema: str | None = None) -> None:
+        """A database or a schema is gone, and with it what is kept here about its objects."""
+        self.sequences.drop_namespace(database, schema)
+        self.stages.drop_namespace(database, schema)
+        self.file_formats.drop_namespace(database, schema)
 
     def move_constraints(self, old: TableKey, new: TableKey) -> None:
         """A table was renamed: what is kept about it follows, and so do foreign keys to it."""
@@ -109,6 +126,10 @@ class Engine:
         types = self.column_kinds.pop(old, None)
         if types:
             self.column_kinds[new] = types
+        self.stages.move_table(old, new)
+        history = self.loaded.pop(old, None)
+        if history:
+            self.loaded[new] = history
         for constraints in self.constraints.values():
             for constraint in constraints:
                 if constraint.references == old:
@@ -134,6 +155,7 @@ class Engine:
 
     def close(self) -> None:
         self._root.close()
+        self.stages.close()
 
     def _scalar(self, sql: str, params: list[str]) -> bool:
         cursor = self._root.cursor()
@@ -192,4 +214,4 @@ class Engine:
                 cursor.execute(f"DETACH {quote(name)}")
             finally:
                 cursor.close()
-        self.sequences.drop_namespace(name)
+        self.forget_namespace(name)

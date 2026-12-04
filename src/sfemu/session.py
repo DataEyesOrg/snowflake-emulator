@@ -53,6 +53,8 @@ class Session:
     user: str
     account: str
     cursor: duckdb.DuckDBPyConnection
+    # The driver, as it named itself at login: ("PythonConnector", "4.8.0").
+    client: tuple[str, str] = ("", "")
     database: str | None = None
     schema: str | None = None
     warehouse: str | None = None
@@ -72,6 +74,11 @@ class Session:
     scratch: list[str] = field(default_factory=list)
     # What SET gave a value to, by name in upper case.
     variables: Variables = field(default_factory=dict)
+    # The temporary stages of the session, dropped when it closes.
+    temporary_stages: set[tuple[str, str, str]] = field(default_factory=set)
+    temporary_formats: set[tuple[str, str, str]] = field(default_factory=set)
+    # The stage location of the session's last PUT: see sfemu.sql.staging.put.
+    last_put_target: str | None = None
 
     def use(self, database: str | None, schema: str | None) -> None:
         """Point both the session and its DuckDB cursor at a database and schema."""
@@ -105,6 +112,7 @@ class SessionManager:
         warehouse: str | None,
         role: str | None,
         parameters: dict[str, Any] | None = None,
+        client: tuple[str, str] = ("", ""),
     ) -> Session:
         session = Session(
             id=next(self._ids),
@@ -115,6 +123,7 @@ class SessionManager:
             cursor=self._engine.cursor(),
             warehouse=warehouse,
             role=role or "PUBLIC",
+            client=client,
         )
         # Snowflake applies the login parameters and echoes them back; that
         # echo is how a driver learns the server agreed to e.g. Arrow results.
@@ -175,4 +184,8 @@ class SessionManager:
                     session.cursor.execute(
                         f"DROP TABLE IF EXISTS {quote(database)}.{quote(schema)}.{quote(name)}"
                     )
+            for stage in session.temporary_stages:
+                self._engine.stages.drop(stage)
+            for file_format in session.temporary_formats:
+                self._engine.file_formats.drop(file_format)
             session.cursor.close()

@@ -25,12 +25,16 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="do not create the database and schema named at login when they are missing",
     )
+    serve.add_argument(
+        "--stage-dir",
+        help="keep the files of the stages in this directory instead of a temporary one",
+    )
     serve.add_argument("--verbose", action="store_true", help="log every statement")
     args = parser.parse_args(argv)
 
     logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s")
     logging.getLogger("sfemu").setLevel(logging.DEBUG if args.verbose else logging.INFO)
-    app = create_app(auto_create=not args.no_auto_create)
+    app = create_app(auto_create=not args.no_auto_create, stage_directory=args.stage_dir)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

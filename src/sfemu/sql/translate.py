@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
@@ -16,6 +18,9 @@ DUCKDB = "duckdb"
 
 def parse(sql: str) -> list[exp.Expression]:
     """Parse Snowflake SQL into statements with Snowflake identifier casing applied."""
+    put = _PUT.match(sql)
+    if put is not None:
+        return [_put(put)]
     try:
         statements = sqlglot.parse(sql, read=SNOWFLAKE)
     except (ParseError, TokenError) as exc:
@@ -31,6 +36,32 @@ def parse(sql: str) -> list[exp.Expression]:
     # Unquoted identifiers fold to upper case in Snowflake; do it once, here.
     statements = [normalize_identifiers(s, dialect=SNOWFLAKE) for s in statements]
     return statements
+
+
+# PUT is read here and not by sqlglot, whose tokenizer takes the "/*" of
+# file:///tmp/*.csv for the start of a comment.
+_PUT = re.compile(
+    r"\s*PUT\s+(?:/\*.*?\*/\s*)?(?P<source>'file://[^']*'|file://\S+)\s+"
+    r"(?P<target>'@[^']*'|@[^\s;]+|\?)"
+    r"(?P<options>(?:\s+\w+\s*=\s*\w+)*)\s*;?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_PUT_OPTION = re.compile(r"(\w+)\s*=\s*(\w+)")
+
+
+def _put(found: re.Match[str]) -> exp.Put:
+    options = []
+    target = found.group("target")
+    for name, value in _PUT_OPTION.findall(found.group("options")):
+        given: exp.Expression = exp.var(value)
+        if value.upper() in ("TRUE", "FALSE"):
+            given = exp.Boolean(this=value.upper() == "TRUE")
+        options.append(exp.Property(this=exp.var(name), value=given))
+    return exp.Put(
+        this=exp.Literal.string(found.group("source").strip("'")),
+        target=exp.Placeholder() if target == "?" else exp.var(target.strip("'")),
+        properties=exp.Properties(expressions=options),
+    )
 
 
 def normalize(expression: exp.Expression) -> exp.Expression:
@@ -157,10 +188,31 @@ def check_supported(statement: exp.Expression) -> None:
             raise errors.unsupported(f"function {node.name.upper()}")
         if isinstance(node, exp.Table) and isinstance(node.this, functions.TABLE_FUNCTIONS):
             continue
+        if is_stage(node) or infer_schema(node) is not None:
+            continue  # read by the executor: see sfemu.sql.staging
+        if isinstance(node.parent, exp.TableFromRows) and infer_schema(node.parent) is not None:
+            continue
         if isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier):
             raise errors.unsupported(f"table function {_callable_name(node.this)}")
         if isinstance(node, exp.Unnest | exp.ReadCSV):
             raise errors.unsupported(f"table function {_callable_name(node)}")
+
+
+def is_stage(node: exp.Expression) -> bool:
+    """Whether a FROM item is a stage location: ``@stage/path``."""
+    return (
+        isinstance(node, exp.Table)
+        and isinstance(node.this, exp.Var | exp.Literal)
+        and node.name.startswith("@")
+    )
+
+
+def infer_schema(node: exp.Expression) -> exp.Anonymous | None:
+    """The call inside ``TABLE(INFER_SCHEMA(...))``, if that is what a FROM item is."""
+    call = node.this if isinstance(node, exp.TableFromRows) else None
+    if isinstance(call, exp.Anonymous) and call.name.upper() == "INFER_SCHEMA":
+        return call
+    return None
 
 
 def result_scans(statement: exp.Expression) -> list[exp.Expression]:

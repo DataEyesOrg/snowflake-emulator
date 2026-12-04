@@ -6,7 +6,7 @@ sqlglot, совместимый по протоколу с драйверами 
 ## Состояние
 
 Фазы 1, 2 и 3 сделаны (кроме прогона на реальном dbt-проекте и сверки корпуса
-с настоящим аккаунтом). Сделано и проверено автотестами на
+с настоящим аккаунтом), фаза 4 начата. Сделано и проверено автотестами на
 `snowflake-connector-python` 5.2, 3.15 и 4.8 и на Snowflake CLI 3.34:
 
 - [x] логин, сессия, логаут (продление токена и heartbeat проверены только сырым HTTP)
@@ -119,6 +119,31 @@ differences»): исходное смещение `TIMESTAMP_TZ` и наносе
       выполняется, план — заглушка
 - [ ] `SHOW FUNCTIONS`, `DESCRIBE SEQUENCE`, `TABLE(GETNEXTVAL(seq))`,
       `INFORMATION_SCHEMA.SEQUENCES`
+
+Фаза 4, начата (`tests/test_stages.py`, `tests/test_copy.py`; проходит на
+коннекторах 5.2, 3.15 и 4.8):
+
+- [x] внутренние стейджи: именованные, пользовательский `@~`, табличный
+      `@%t`; `CREATE` / `DROP` / `SHOW STAGES`. Файлы лежат в каталоге
+      эмулятора (`sfemu/stages.py`)
+- [x] `PUT` / `GET` / `LIST` / `REMOVE`. Драйверу сообщается, что стейдж —
+      бакет GCS по адресу самого эмулятора, и файл принимает тот же
+      HTTP-сервер (`/stages/...`). Коннекторам Python до 5.0, которые
+      приписывают к адресу `https://`, выдаётся готовый URL на каждый файл
+- [x] форматы файлов: `CREATE` / `DROP` / `SHOW FILE FORMATS` и inline; CSV,
+      JSON, Parquet; сжатие gzip, bz2, zstd, brotli, deflate. Файлы читает
+      Python, а не DuckDB, у которого доступа к файлам нет (`sfemu/files.py`)
+- [x] `COPY INTO <table>`: `FILES`, `PATTERN`, `ON_ERROR`, `FORCE`, `PURGE`,
+      `MATCH_BY_COLUMN_NAME`, трансформации, история загрузок по таблице
+- [x] `SELECT ... FROM @stage` с `METADATA$`-колонками, `INFER_SCHEMA`,
+      `write_pandas` (в том числе с автосозданием таблицы)
+- [ ] выгрузка `COPY INTO @stage`
+- [ ] внешние стейджи (S3 и др.): создаются, но не читаются
+- [ ] `VALIDATION_MODE`, `DESCRIBE STAGE` / `FILE FORMAT`, `ALTER STAGE`,
+      Avro / ORC / XML, каталог стейджа (directory table)
+- [ ] проверка на других драйверах (JDBC, Go, ODBC) — вместе с фазой 5
+- [ ] ожидания записаны по документации и по поведению коннекторов; с
+      настоящим аккаунтом не сверены
 
 Фаза 0 пропущена и остаётся открытой: спайк на fakesnow не сделан, корпус
 conformance-тестов начат в фазе 3, но с настоящим аккаунтом ещё не сверен.

@@ -18,11 +18,12 @@ import duckdb
 import sqlglot
 from sqlglot import exp
 
-from sfemu import errors
+from sfemu import errors, files
 from sfemu.engine import FOREIGN_KEY, INTERNAL_DATABASES, PRIMARY_KEY, UNIQUE, Constraint, TableKey
 from sfemu.sequences import Sequences
 from sfemu.sql import semi
 from sfemu.sql.variables import Variables
+from sfemu.stages import Stages
 from sfemu.types import Column, fixed_column, text_column
 
 OWNER = "SYSADMIN"
@@ -96,6 +97,8 @@ def show(
     constraints: dict[TableKey, list[Constraint]],
     column_kinds: ColumnKinds,
     sequences: Sequences,
+    stages: Stages,
+    file_formats: files.FileFormats,
 ) -> Rows:
     """Answer a SHOW command for a session whose current namespace is given."""
     what = str(statement.name).upper()
@@ -108,6 +111,20 @@ def show(
     elif what in ("OBJECTS", "TABLES", "VIEWS"):
         scope = _scope(cursor, statement, database, schema, default="SCHEMA")
         columns, rows = _show_objects(cursor, what, terse, scope, started)
+    elif what == "FILE FORMATS":
+        scope = _scope(cursor, statement, database, schema, default="SCHEMA")
+        columns = _columns(
+            "created_on:ts name database_name schema_name type owner comment format_options "
+            "owner_role_type"
+        )
+        rows = [
+            [found.created, key[2], key[0], key[1], files.resolve(found.options)["TYPE"], OWNER,
+             found.comment or "", json.dumps(files.resolve(found.options)), "ROLE"]
+            for key, found in file_formats.listed(*scope)
+        ]  # fmt: skip
+    elif what == "STAGES":
+        scope = _scope(cursor, statement, database, schema, default="SCHEMA")
+        columns, rows = _show_stages(stages, scope)
     elif what == "SEQUENCES":
         scope = _scope(cursor, statement, database, schema, default="SCHEMA")
         columns, rows = _show_sequences(sequences, scope)
@@ -332,6 +349,23 @@ def show_variables(session_id: int, variables: Variables, like: str | None) -> R
         for name, found in sorted(variables.items())
         if pattern.fullmatch(name)
     ]
+    return columns, rows
+
+
+def _show_stages(stages: Stages, scope: tuple[str | None, str | None]) -> Rows:
+    columns = _columns(
+        "created_on:ts name database_name schema_name url has_credentials has_encryption_key "
+        "owner comment region type cloud notification_channel storage_integration endpoint "
+        "owner_role_type directory_enabled"
+    )
+    rows = []
+    for found in stages.listed(*scope):
+        kind = "EXTERNAL" if found.url else "INTERNAL"
+        kind += " TEMPORARY" if found.temporary else ""
+        rows.append(
+            [found.created, found.key[2], found.key[0], found.key[1], found.url or "", "N", "N",
+             OWNER, found.comment or "", None, kind, None, None, None, None, "ROLE", "N"]
+        )  # fmt: skip
     return columns, rows
 
 
@@ -711,6 +745,10 @@ def _columns(spec: str) -> list[Column]:
 
 
 _TERSE = _columns("created_on:ts name kind database_name schema_name")
+COPY = _columns(
+    "file status rows_parsed:n rows_loaded:n error_limit:n errors_seen:n first_error "
+    "first_error_line:n first_error_character:n first_error_column_name"
+)
 EXPLAIN = _columns(
     "step:n id:n parentOperators operation objects alias expressions partitionsTotal:n "
     "partitionsAssigned:n bytesAssigned:n"

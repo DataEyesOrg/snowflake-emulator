@@ -182,7 +182,7 @@ def test_syntax_error(conn):
     [
         "show warehouses",
         "create warehouse wh",
-        "put file:///tmp/data.csv @stage",
+        "copy into @some_stage from (select 1)",
         "call some_procedure()",
         "describe warehouse wh",
     ],

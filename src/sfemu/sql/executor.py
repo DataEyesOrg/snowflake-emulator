@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import datetime as dt
+import itertools
 import json
 import re
 import threading
@@ -27,7 +28,7 @@ import pyarrow as pa
 import sqlglot
 from sqlglot import exp
 
-from sfemu import errors
+from sfemu import errors, files
 from sfemu.arrow import ipc_stream, snowflake_table
 from sfemu.engine import (
     DEFAULT_SCHEMA,
@@ -42,7 +43,8 @@ from sfemu.engine import (
 from sfemu.errors import SnowflakeError
 from sfemu.sequences import FUNCTION as NEXTVAL
 from sfemu.session import DEFAULT_PARAMETERS, Session
-from sfemu.sql import functions, metadata, semi, translate, variables
+from sfemu.sql import functions, metadata, semi, staging, translate, variables
+from sfemu.stages import Location, StagedFile
 from sfemu.types import Column, column_from_duckdb, encode_value, fixed_column, text_column
 
 # Statement type ids as Snowflake reports them. Drivers classify by family
@@ -53,11 +55,16 @@ UPDATE = 0x3200
 DELETE = 0x3300
 MERGE = 0x3500
 MULTI_STATEMENT = 0xA000
+COPY = 0x3600
 SET = 0x4000
 ALTER_SESSION = 0x4100
 USE = 0x4300
 TRANSACTION = 0x5000
+LIST = 0x4900
 DDL = 0x6000
+GET = 0x7000
+PUT = 0x7100
+REMOVE = 0x7200
 
 # Result formats a driver can ask for; SELECT answers in the requested one,
 # everything else stays JSON (drivers read DML row counts from the rowset).
@@ -111,6 +118,8 @@ class QueryResult:
     source: pa.Table | None = None
     values: list[Any] | None = None
     types: list[str] | None = None
+    # What a PUT or a GET tells the driver about the transfer it is to make.
+    transfer: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.total is None:
@@ -479,6 +488,7 @@ class Executor:
         return QueryResult(columns, [counts], type_id)
 
     def _dispatch(self, session: Session, statement: exp.Expression, params: list) -> QueryResult:
+        params = variables.bind_identifiers(statement, params)
         statement = variables.substitute(statement, session.variables)
         if isinstance(statement, exp.Query):
             return self._query(session, statement, params)
@@ -498,6 +508,15 @@ class Executor:
             return self._use(session, statement)
         if isinstance(statement, exp.Set):
             return self._set(session, statement, params)
+        if isinstance(statement, exp.Copy):
+            return self._copy_into(session, statement, params)
+        if isinstance(statement, exp.Put):
+            transfer = staging.put(self._engine, session, statement)
+            return QueryResult(staging.TRANSFER_COLUMNS, [], PUT, transfer=transfer)
+        if isinstance(statement, exp.ListStage):
+            listed = _rows_result(*staging.list_files(self._engine, session, statement))
+            listed.statement_type_id = LIST
+            return listed
         if isinstance(statement, exp.Alter) and statement.args.get("kind") == "SESSION":
             return self._alter_session(session, statement)
         if isinstance(statement, exp.Alter) and statement.args.get("kind") in _RELATION_KINDS:
@@ -520,6 +539,15 @@ class Executor:
                 return _rows_result(metadata.GRANTS, [])
             if head == "SHOW" and rest.split()[:1] and rest.split()[0].upper() == "VARIABLES":
                 return _rows_result(*self._show_variables(session, f"SHOW {rest}"))
+            if head == "GET":
+                transfer = staging.get(self._engine, session, rest)
+                return QueryResult(staging.TRANSFER_COLUMNS, [], GET, transfer=transfer)
+            if head in ("REMOVE", "RM"):
+                removed = _rows_result(
+                    *staging.remove(self._engine, session, statement.expression.name)
+                )
+                removed.statement_type_id = REMOVE
+                return removed
             if head == "EXPLAIN":
                 return self._explain(session, statement.expression.name, params)
             if head == "ALTER" and rest.split()[:1] and rest.split()[0].upper() == "SEQUENCE":
@@ -649,13 +677,14 @@ class Executor:
     ) -> None:
         """Everything that must hold before a statement may reach DuckDB."""
         functions.drop_dual(statement)
+        self._expand_stage_scans(session, statement)
         self._require_namespace(session, statement)
         _resolve_last_query_id(session, statement)
         translate.check_supported(statement)
         self._resolve_sequences(session, statement)
         _resolve_context_functions(session, statement)
         for table in translate.relations(statement):
-            if table is creating:
+            if table is creating or _is_scratch(table):
                 continue
             if self._kind(session, table) is None:
                 raise errors.object_not_found(
@@ -707,6 +736,307 @@ class Executor:
                 else:
                     continue
                 constraint.set("kind", exp.DefaultColumnConstraint(this=_next_value(identity.id)))
+
+    # Stages and COPY --------------------------------------------------------
+
+    def _scratch_arrow(
+        self, session: Session, names: list[str], types: list[str], table: pa.Table
+    ) -> exp.Table:
+        """A DuckDB temporary table of this session holding an Arrow table's values."""
+        cursor = session.cursor
+        name = f"sfemu_stage_{uuid.uuid4().hex}"
+        staged = f"{name}_in"
+        session.scratch.append(name)
+        with contextlib.suppress(duckdb.Error):
+            cursor.fetchall()  # see _scratch_table
+        casts = [
+            f"CAST(c{i} AS {kind}) AS {quote(column)}"
+            for i, (column, kind) in enumerate(zip(names, types, strict=True))
+        ]
+        cursor.register(staged, table)
+        try:
+            cursor.execute(
+                f"CREATE TEMP TABLE temp.main.{quote(name)} AS "
+                f"SELECT {', '.join(casts)} FROM temp.main.{quote(staged)}"
+            ).fetchall()
+        finally:
+            cursor.unregister(staged)
+        return exp.table_(name, "main", "temp", quoted=True)
+
+    def _read_staged(self, staged: StagedFile, options: dict[str, Any]) -> files.Records:
+        try:
+            return files.read(staged.name, staged.stored.read_bytes(), options)
+        except ValueError as exc:
+            raise SnowflakeError(
+                "100016", "22000", f"Error in file '{staged.name}': {exc}"
+            ) from exc
+
+    def _expand_stage_scans(self, session: Session, statement: exp.Expression) -> None:
+        """SELECT ... FROM @stage: read the staged files into a temporary table."""
+        engine, started = self._engine, dt.datetime.now(dt.UTC)
+        for node in list(statement.find_all(exp.TableFromRows)):
+            call = translate.infer_schema(node)
+            if call is None:
+                continue
+            given = {
+                kwarg.this.name.upper(): kwarg.expression.name
+                for kwarg in call.expressions
+                if isinstance(kwarg, exp.Kwarg)
+            }
+            if "LOCATION" not in given or "FILE_FORMAT" not in given:
+                raise errors.syntax_error("INFER_SCHEMA needs LOCATION => and FILE_FORMAT =>.")
+            location = staging.locate(engine, session, given["LOCATION"])
+            options = staging.format_options(
+                engine, session, {"FORMAT_NAME": given["FILE_FORMAT"]}, location.stage
+            )
+            found = [
+                (staged, staged.stored.read_bytes()) for staged in engine.stages.find(location)
+            ]
+            scratch = self._scratch_arrow(session, *staging.inferred_schema(found, options))
+            if node.args.get("alias") is not None:
+                scratch.set("alias", node.args["alias"].copy())
+            node.replace(scratch)
+        tables = [table for table in statement.find_all(exp.Table) if translate.is_stage(table)]
+        if not tables:
+            return
+        for table in tables:
+            location = staging.locate(engine, session, table.name)
+            named, pattern = table.args.get("format"), table.args.get("pattern")
+            given = {"FORMAT_NAME": named.name} if named is not None else None
+            options = staging.format_options(engine, session, given, location.stage)
+            found = engine.stages.find(location, pattern.name if pattern is not None else None)
+            read = [(staged, self._read_staged(staged, options)) for staged in found]
+            scan = staging.scan_table(read, _positions(statement), started)
+            scratch = self._scratch_arrow(session, *scan)
+            if table.args.get("alias") is not None:
+                scratch.set("alias", table.args["alias"].copy())
+            table.replace(scratch)
+
+    def _copy_into(self, session: Session, statement: exp.Copy, params: list) -> QueryResult:
+        """COPY INTO <table> FROM @stage, file by file."""
+        engine = self._engine
+        target, named_columns = statement.this, None
+        if isinstance(target, exp.Schema):
+            named_columns = [column.name for column in target.expressions]
+            target = target.this
+        if translate.is_stage(target):
+            raise errors.unsupported("COPY INTO a stage")
+        key = staging.key_of(session, target, "COPY INTO")
+        if self._kind(session, target) != "TABLE":
+            raise errors.object_not_found(f"Table '{key[2]}' does not exist or not authorized.")
+        sources = statement.args.get("files") or []
+        source = sources[0] if len(sources) == 1 else None
+        query = source.this if isinstance(source, exp.Subquery) else None
+        if query is not None:
+            scanned = [table for table in query.find_all(exp.Table) if translate.is_stage(table)]
+            if not isinstance(query, exp.Select) or len(scanned) != 1:
+                raise errors.unsupported("COPY INTO from a query that does not read one stage")
+            source = scanned[0]
+        if source is None or not translate.is_stage(source):
+            raise errors.unsupported("COPY INTO from anything but a stage")
+        options = _copy_options(statement)
+        if "VALIDATION_MODE" in options:
+            raise errors.unsupported("COPY INTO with VALIDATION_MODE")
+        location = staging.locate(engine, session, source.name)
+        named, pattern = source.args.get("format"), source.args.get("pattern")
+        given = options.get("FILE_FORMAT") or (
+            {"FORMAT_NAME": named.name} if named is not None else None
+        )
+        file_format = staging.format_options(engine, session, given, location.stage)
+        pattern = options.get("PATTERN") or (pattern.name if pattern is not None else None)
+        found = engine.stages.find(location, pattern)
+        if options.get("FILES") is not None:
+            base = location.path
+            base += "/" if base and not base.endswith("/") else ""
+            everything = {f.name: f for f in engine.stages.find(Location(location.stage, ""))}
+            found = []
+            for name in options["FILES"]:
+                if base + str(name).lstrip("/") not in everything:
+                    raise SnowflakeError(
+                        "091016", "22000", f"Remote file '{base}{name}' was not found."
+                    )
+                found.append(everything[base + str(name).lstrip("/")])
+        on_error = str(options.get("ON_ERROR", "ABORT_STATEMENT")).upper()
+        history = engine.loaded.setdefault(key, {})
+        stage = location.stage
+        pending = [
+            staged
+            for staged in found
+            if options.get("FORCE") or history.get((stage.id, staged.name)) != staged.md5
+        ]
+        if not pending:
+            return _status("Copy executed with 0 files processed.", COPY)
+        plan = _LoadPlan(
+            target=target,
+            columns=named_columns,
+            described=metadata.describe(
+                session.cursor, *key, [], engine.column_kinds, engine.sequences
+            )[1],
+            file_format=file_format,
+            query=query,
+            source=source,
+            match=str(options.get("MATCH_BY_COLUMN_NAME", "NONE")).upper(),
+            on_error=on_error,
+            params=params,
+            started=dt.datetime.now(dt.UTC),
+        )
+        rows = []
+        with _atomic(session) if on_error == "ABORT_STATEMENT" else contextlib.nullcontext():
+            for staged in pending:
+                rows.append(self._load_file(session, plan, stage, staged))
+        for staged, row in zip(pending, rows, strict=True):
+            if row[1] in ("LOADED", "PARTIALLY_LOADED"):
+                history[(stage.id, staged.name)] = staged.md5
+                if options.get("PURGE"):
+                    engine.stages.remove(stage, staged.name)
+        result = _rows_result(metadata.COPY, rows)
+        result.statement_type_id = COPY
+        return result
+
+    def _load_file(
+        self, session: Session, plan: _LoadPlan, stage: Any, staged: StagedFile
+    ) -> list[Any]:
+        """Load one staged file; return its row of the COPY result."""
+        name = staging.display_name(stage, staged)
+        abort = plan.on_error == "ABORT_STATEMENT"
+        try:
+            records = self._read_staged(staged, plan.file_format)
+        except SnowflakeError as failure:
+            if abort:
+                raise
+            return [name, "LOAD_FAILED", 0, 0, 1, 1, failure.message, None, None, None]
+        total = len(records.rows)
+        offset = 1 if plan.file_format.get("PARSE_HEADER") else 0
+        offset += int(plan.file_format.get("SKIP_HEADER") or 0)
+        scan = staging.scan_table([(staged, records)], _positions(plan.query), plan.started)
+        scratch = self._scratch_arrow(session, *scan)
+        # The rows that cannot be loaded, by number, with what is wrong with them.
+        bad: dict[int, str] = dict(_miscounted(plan, records))
+        if bad and abort:
+            first = min(bad)
+            raise SnowflakeError(
+                "100080", "22000", f"{bad[first]}\n  File '{name}', line {first + offset}"
+            )
+        insert = self._copy_insert(session, plan, records, scratch)
+        self._check(session, insert)
+        sql = self._compile(session, insert)[0]
+        cursor = session.cursor
+
+        def load(low: int, high: int) -> int:
+            """Insert the rows numbered low to high; split around a row that fails."""
+            try:
+                return cursor.execute(sql, [*plan.params, low, high]).fetchone()[0]
+            except duckdb.Error as exc:
+                failure = errors.from_duckdb(exc)
+                if abort:
+                    raise SnowflakeError(
+                        failure.code,
+                        failure.sqlstate,
+                        f"{failure.message}\n  File '{name}'",
+                    ) from exc
+                if session.in_transaction:
+                    # DuckDB has aborted the transaction: nothing more can be loaded in it.
+                    raise failure from exc
+                if low == high or plan.on_error != "CONTINUE":
+                    bad.setdefault(low, failure.message)
+                    return 0
+                middle = (low + high) // 2
+                return load(low, middle) + load(middle + 1, high)
+
+        loaded = 0
+        try:
+            if plan.on_error == "CONTINUE":
+                edges = [0, *sorted(bad), total + 1]
+                for before, after in itertools.pairwise(edges):
+                    if after - before > 1:
+                        loaded += load(before + 1, after - 1)
+            elif not bad:
+                loaded = load(1, total) if total else 0
+        finally:
+            with contextlib.suppress(duckdb.Error):
+                cursor.execute(f"DROP TABLE IF EXISTS {scratch.sql(dialect=translate.DUCKDB)}")
+        if not bad:
+            return [name, "LOADED", total, loaded, 1, 0, None, None, None, None]
+        first = min(bad)
+        status = "PARTIALLY_LOADED" if loaded else "LOAD_FAILED"
+        limit = total if plan.on_error == "CONTINUE" else 1
+        seen = len(bad) if plan.on_error == "CONTINUE" else 1
+        return [name, status, total, loaded, limit, seen, bad[first], first + offset, None, None]
+
+    def _copy_insert(
+        self, session: Session, plan: _LoadPlan, records: files.Records, scratch: exp.Table
+    ) -> exp.Insert:
+        """The INSERT that loads the rows of one file numbered from ? to ?."""
+        rows = (
+            exp.select("*")
+            .from_(scratch)
+            .where(
+                exp.column(staging.ROW_NUMBER, quoted=True).between(
+                    exp.Placeholder(), exp.Placeholder()
+                )
+            )
+        )
+        target = plan.target.sql(dialect=translate.SNOWFLAKE)
+        if plan.query is not None:
+            query = plan.query.copy()
+            read = next(t for t in query.find_all(exp.Table) if translate.is_stage(t))
+            alias = read.args.get("alias")
+            read.replace(rows.subquery(alias.copy() if alias is not None else "_STAGED"))
+            columns = [exp.to_identifier(name, quoted=True) for name in plan.columns or []]
+            into = exp.Schema(this=plan.target.copy(), expressions=columns) if columns else None
+            return exp.Insert(this=into or plan.target.copy(), expression=query)
+        types = {row[0]: row[1] for row in plan.described}
+        names = plan.columns or list(types)
+        missing = [name for name in names if name not in types]
+        if missing:
+            raise SnowflakeError(
+                "000904", "42000", f"SQL compilation error:\ninvalid identifier '{missing[0]}'"
+            )
+        values: dict[str, str] = {}
+        if plan.match != "NONE":
+            keys = records.header if records.header else _keys(records)
+            fold = (lambda text: text) if plan.match == "CASE_SENSITIVE" else str.upper
+            matched: dict[str, list[str]] = {}
+            for position, found in enumerate(keys, start=1):
+                column = next((name for name in names if fold(name) == fold(found)), None)
+                if column is not None:
+                    reads = f"GET($1, {_quoted(found)})" if records.variant else f"${position}"
+                    matched.setdefault(column, []).append(reads)
+            # Keys that differ in case only are one column: whichever a record has.
+            values = {
+                column: reads[0] if len(reads) == 1 else f"COALESCE({', '.join(reads)})"
+                for column, reads in matched.items()
+            }
+            if not values:
+                raise SnowflakeError(
+                    "002063",
+                    "42601",
+                    "SQL compilation error:\nNo column of the file matches a column of the "
+                    "table by name.",
+                )
+        elif records.variant:
+            if len(names) != 1:
+                raise SnowflakeError(
+                    "002019",
+                    "0A000",
+                    f"SQL compilation error:\n{plan.file_format['TYPE']} file format can produce "
+                    "one and only one column of type variant, object, or array. Load data into "
+                    "separate columns using the MATCH_BY_COLUMN_NAME copy option or copy with "
+                    "transformation.",
+                )
+            values[names[0]] = "$1"
+        else:
+            values = {name: f"${position}" for position, name in enumerate(names, start=1)}
+        select = ", ".join(
+            _converted(value, types[name], plan.file_format, records.variant)
+            for name, value in values.items()
+        )
+        listed = ", ".join(quote(name) for name in values)
+        sql = f"INSERT INTO {target} ({listed}) SELECT {select} FROM _STAGED"
+        insert = translate.parse(sql)[0]
+        staged = next(t for t in insert.find_all(exp.Table) if t.name == "_STAGED")
+        staged.replace(rows.subquery("_STAGED"))
+        return insert
 
     def _expand_result_scans(self, session: Session, statement: exp.Expression) -> None:
         """Point every RESULT_SCAN('<query id>') at a temporary table holding that result."""
@@ -911,7 +1241,7 @@ class Executor:
                     raise _already_exists(name)
                 # Replacing a schema drops it together with its contents.
                 session.cursor.execute(f"DROP SCHEMA {quote(database)}.{quote(name)} CASCADE")
-                self._engine.sequences.drop_namespace(database, name)
+                self._engine.forget_namespace(database, name)
             statement.set("replace", False)  # DuckDB has no CREATE OR REPLACE SCHEMA
             session.cursor.execute(translate.to_duckdb(statement))
             session.use(database, name)  # like CREATE DATABASE, this moves the session
@@ -937,6 +1267,8 @@ class Executor:
             constraints = _pop_constraints(statement, qualify) if kind == "TABLE" else []
             if kind == "VIEW" and translate.result_scans(statement):
                 raise errors.unsupported("RESULT_SCAN in a view")
+            if kind == "VIEW" and any(translate.is_stage(t) for t in statement.find_all(exp.Table)):
+                raise errors.unsupported("a stage in a view")
             if kind == "VIEW":
                 # Pin what the view reads to where it resolves now, as Snowflake
                 # does; the definition then survives a move to another schema.
@@ -959,6 +1291,53 @@ class Executor:
             else:
                 session.temporary_tables.discard(key)
             return _status(f"{_RELATION_KINDS[kind]} {name} successfully created.", DDL)
+
+        if kind == "FILE FORMAT":
+            key = staging.key_of(session, target, "CREATE FILE FORMAT")
+            name = key[2]
+            if not self._engine.has_schema(key[0], key[1]):
+                raise errors.object_not_found(
+                    f"Schema '{key[0]}.{key[1]}' does not exist or not authorized."
+                )
+            if self._engine.file_formats.get(key) is not None:
+                if if_not_exists:
+                    return _status(f"{name} already exists, statement succeeded.", DDL)
+                if not replace:
+                    raise _already_exists(name)
+            properties = statement.args.get("properties")
+            given = properties.expressions if properties is not None else []
+            temporary = any(isinstance(prop, exp.TemporaryProperty) for prop in given)
+            comment = statement.find(exp.SchemaCommentProperty)
+            self._engine.file_formats.create(
+                key,
+                staging.property_values(given),
+                temporary=temporary,
+                comment=comment.this.name if comment is not None else None,
+            )
+            if temporary:
+                session.temporary_formats.add(key)
+            else:
+                session.temporary_formats.discard(key)
+            return _status(f"File format {name} successfully created.", DDL)
+
+        if kind == "STAGE":
+            key = staging.key_of(session, target, "CREATE STAGE")
+            name = key[2]
+            if not self._engine.has_schema(key[0], key[1]):
+                raise errors.object_not_found(
+                    f"Schema '{key[0]}.{key[1]}' does not exist or not authorized."
+                )
+            if self._engine.stages.named(key) is not None:
+                if if_not_exists:
+                    return _status(f"{name} already exists, statement succeeded.", DDL)
+                if not replace:
+                    raise _already_exists(name)
+            created = self._engine.stages.create(key, **staging.create_stage(session, statement))
+            if created.temporary:
+                session.temporary_stages.add(key)
+            else:
+                session.temporary_stages.discard(key)
+            return _status(f"Stage area {name} successfully created.", DDL)
 
         if kind == "SEQUENCE":
             self._require_namespace(session, statement)
@@ -1009,7 +1388,7 @@ class Executor:
                 # Snowflake drops a schema together with its contents.
                 statement.set("cascade", True)
                 session.cursor.execute(translate.to_duckdb(statement))
-                self._engine.sequences.drop_namespace(database, name)
+                self._engine.forget_namespace(database, name)
                 if (session.database, session.schema) == (database, name):
                     session.use(database, None)
         elif kind in _RELATION_KINDS:
@@ -1022,6 +1401,16 @@ class Executor:
                 session.cursor.execute(translate.to_duckdb(statement))
                 session.temporary_tables.discard(_qualify(session, target))
                 self._engine.forget(_qualify(session, target))
+        elif kind == "FILE FORMAT":
+            key = staging.key_of(session, target, "DROP FILE FORMAT")
+            exists = self._engine.file_formats.get(key) is not None
+            self._engine.file_formats.drop(key)
+            session.temporary_formats.discard(key)
+        elif kind == "STAGE":
+            key = staging.key_of(session, target, "DROP STAGE")
+            exists = self._engine.stages.named(key) is not None
+            self._engine.stages.drop(key)
+            session.temporary_stages.discard(key)
         elif kind == "SEQUENCE":
             self._require_namespace(session, statement)
             key = _qualify(session, target)
@@ -1296,6 +1685,8 @@ class Executor:
             constraints=self._engine.constraints,
             column_kinds=self._engine.column_kinds,
             sequences=self._engine.sequences,
+            stages=self._engine.stages,
+            file_formats=self._engine.file_formats,
         )
         return _rows_result(columns, rows)
 
@@ -1533,6 +1924,112 @@ class Executor:
             raise _no_current("database", action)
         if needs_schema and session.schema is None:
             raise _no_current("schema", action)
+
+
+@dataclass
+class _LoadPlan:
+    """What a COPY INTO does with every file it loads."""
+
+    target: exp.Table
+    columns: list[str] | None  # those named after the table, if any
+    described: list[list[Any]]  # the rows of DESCRIBE TABLE for the target
+    file_format: dict[str, Any]
+    query: exp.Select | None  # the transformation, if the COPY has one
+    source: exp.Table  # the stage as the statement names it
+    match: str  # MATCH_BY_COLUMN_NAME
+    on_error: str
+    params: list
+    started: dt.datetime
+
+
+def _is_scratch(table: exp.Table) -> bool:
+    """A temporary table the emulator made itself: a result or the files of a stage."""
+    return table.catalog == "temp" and table.db == "main" and table.name.startswith("sfemu_")
+
+
+def _positions(statement: exp.Expression | None) -> int:
+    """The highest ``$n`` a statement reads."""
+    found = [0]
+    for parameter in statement.find_all(exp.Parameter) if statement is not None else []:
+        if isinstance(parameter.this, exp.Literal) and parameter.this.is_int:
+            found.append(int(parameter.this.name))
+    return max(found)
+
+
+def _copy_options(statement: exp.Copy) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    for parameter in statement.args.get("params") or []:
+        name = parameter.name.upper()
+        if name == "FILE_FORMAT":
+            options[name] = staging.property_values(parameter.expressions)
+        elif name == "FILES":
+            value = staging.property_values(
+                [exp.Property(this=exp.var("FILES"), value=parameter.expression)]
+            )["FILES"]
+            options[name] = value if isinstance(value, list) else [value]
+        else:
+            options[name] = staging.property_values(
+                [exp.Property(this=exp.var(name), value=parameter.expression)]
+            )[name]
+    return options
+
+
+def _miscounted(plan: _LoadPlan, records: files.Records) -> Iterator[tuple[int, str]]:
+    """The records of a CSV file that have another number of fields than the table has columns."""
+    plain = plan.query is None and plan.match == "NONE" and not records.variant
+    if not plain or not plan.file_format.get("ERROR_ON_COLUMN_COUNT_MISMATCH"):
+        return
+    expected = len(plan.columns or plan.described)
+    for number, row in enumerate(records.rows, start=1):
+        if len(row) != expected:
+            yield (
+                number,
+                f"Number of columns in file ({len(row)}) does not match that of the "
+                f"corresponding table ({expected}), use file format option "
+                "error_on_column_count_mismatch=false to ignore this error",
+            )
+
+
+def _keys(records: files.Records) -> list[str]:
+    """The keys of the objects of a semi-structured file, in the order first seen."""
+    keys: dict[str, None] = {}
+    for row in records.rows:
+        value = json.loads(row[0]) if row and row[0] else None
+        if isinstance(value, dict):
+            keys.update(dict.fromkeys(value))
+    return list(keys)
+
+
+def _quoted(text: str) -> str:
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _converted(value: str, kind: str, file_format: dict[str, Any], variant: bool) -> str:
+    """Snowflake SQL that turns a field of a file into a value of a column's type."""
+    base = kind.split("(")[0]
+    if base in ("VARIANT", "ARRAY", "OBJECT"):
+        if variant:
+            return value
+        return (
+            f"PARSE_JSON({value})"
+            if base != "VARIANT"
+            else (f"COALESCE(TRY_PARSE_JSON({value}), TO_VARIANT({value}))")
+        )
+    if not variant:
+        if base in ("VARCHAR", "TEXT", "STRING", "CHAR"):
+            return value
+        for prefix, option, function in (
+            ("TIMESTAMP", "TIMESTAMP_FORMAT", f"TO_{base}"),
+            ("DATE", "DATE_FORMAT", "TO_DATE"),
+            ("TIME", "TIME_FORMAT", "TO_TIME"),
+            ("BINARY", "BINARY_FORMAT", "TO_BINARY"),
+        ):
+            given = str(file_format.get(option) or "AUTO")
+            if base.startswith(prefix) and (given.upper() != "AUTO" or prefix == "BINARY"):
+                return f"{function}({value}, {_quoted(given)})"
+            if base.startswith(prefix):
+                break
+    return f"CAST({value} AS {kind})"
 
 
 _EXPLAIN_USING = re.compile(r"\s*USING\s+(TABULAR|JSON|TEXT)\b", re.IGNORECASE)

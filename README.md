@@ -81,6 +81,7 @@ append) models.
 | Functions | the conditional, numeric, bitwise, string, regular-expression, hashing, aggregate and window functions sqlglot translates, checked by `tests/conformance/functions.sql`; on top of them `BOOLAND` / `BOOLOR` / `BOOLXOR` / `BOOLNOT`, `HASH`, `GETBIT`, `WIDTH_BUCKET`, `HAVERSINE`, `HLL`, `RATIO_TO_REPORT`, `CONDITIONAL_TRUE_EVENT`, `SPLIT_TO_TABLE`, `STRTOK_SPLIT_TO_TABLE`, the `MAP_*` functions, `FROM DUAL` and the `CURRENT_*` context functions |
 | DML | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, with Snowflake's row-count result sets |
 | DDL | `CREATE` / `DROP` for databases, schemas, tables (also transient and temporary, `LIKE` and `CLONE`), views; `TRUNCATE`; `ALTER TABLE` / `VIEW` (rename, also into another schema; `SWAP WITH`; add / drop / rename / retype column; primary keys; comments); `COMMENT ON`; sequences (`CREATE` / `ALTER` / `DROP SEQUENCE`, `seq.NEXTVAL`, also as a column default) and `AUTOINCREMENT` / `IDENTITY` columns |
+| Loading | internal stages: named (`CREATE` / `DROP` / `SHOW STAGES`, also temporary), user (`@~`) and table (`@%t`) stages; `PUT`, `GET`, `LIST`, `REMOVE`; file formats (`CREATE` / `DROP` / `SHOW FILE FORMATS`, or inline) for CSV, JSON and Parquet; `COPY INTO <table>` with `FILES`, `PATTERN`, `ON_ERROR`, `FORCE`, `PURGE`, `MATCH_BY_COLUMN_NAME` and transformations (`FROM (SELECT $1, ... FROM @stage)`); `SELECT ... FROM @stage` with `METADATA$FILENAME` and `METADATA$FILE_ROW_NUMBER`; `INFER_SCHEMA`; `write_pandas` |
 | Catalog | `SHOW` databases, schemas, objects, tables, views (with `TERSE`, `LIKE`, `STARTS WITH`, `LIMIT ... FROM`), columns, primary, unique and imported keys, sequences, session parameters and variables; `DESCRIBE TABLE` / `VIEW`; `INFORMATION_SCHEMA` views `SCHEMATA`, `TABLES`, `VIEWS`, `COLUMNS` |
 | Access control | none: `GRANT` and `REVOKE` are accepted and ignored, `SHOW GRANTS` is empty |
 | Session | `USE`, `ALTER SESSION`, login session parameters, `BEGIN` / `COMMIT` / `ROLLBACK`, `CURRENT_*()`; session variables: `SET`, `UNSET`, `$name`, `GETVARIABLE`, `IDENTIFIER(...)` and `TABLE($name)` |
@@ -141,6 +142,18 @@ they do on Snowflake.
 - `EXPLAIN` compiles the statement and fails where Snowflake's would, but
   the plan it returns is a stub of two rows (`GlobalStats`, `Result`):
   Snowflake's plan describes an engine that is not here.
+- Stages: a driver is told the stage is a Google Cloud Storage bucket at
+  the emulator's own address, and sends its files there over plain HTTP,
+  unencrypted. The files live in a temporary directory that goes with the
+  emulator (`sfemu serve --stage-dir` keeps them elsewhere; what is known
+  about them is still lost on a restart). External stages (`URL = 's3://...'`)
+  can be created but not read.
+- `COPY INTO`: no unloading (`COPY INTO @stage`), no `VALIDATION_MODE`, no
+  Avro, ORC or XML. With `ON_ERROR = SKIP_FILE` or `CONTINUE` inside an open
+  transaction the first bad row fails the statement, as DuckDB aborts the
+  transaction. `first_error_character` and `first_error_column_name` are
+  always empty, and the error texts are DuckDB's where Snowflake has its own.
+  `INFER_SCHEMA` reads Parquet files and CSV files with `PARSE_HEADER`.
 - Column names are matched case-insensitively (`"id"` finds `ID`); table and
   view names are not.
 - A function that sqlglot models but Snowflake does not have (a handful of

@@ -140,6 +140,30 @@ def substitute(statement: exp.Expression, variables: Variables) -> exp.Expressio
     return statement
 
 
+# Where a bind stands for a name or a setting and not for a value of a query:
+# IDENTIFIER(?), ON_ERROR = ? of a COPY, LOCATION => ? of INFER_SCHEMA, the stage of a PUT.
+_WRITTEN_IN = (exp.DynamicIdentifier, exp.CopyParameter, exp.Kwarg, exp.Put)
+
+
+def bind_identifiers(statement: exp.Expression, params: list) -> list:
+    """Write the binds that are not values of a query into the statement; return the rest."""
+    # Depth first is the order the binds are written in.
+    placeholders = list(statement.find_all(exp.Placeholder, bfs=False))
+    if not any(isinstance(placeholder.parent, _WRITTEN_IN) for placeholder in placeholders):
+        return params
+    left = []
+    for placeholder, value in zip(placeholders, params, strict=False):
+        if not isinstance(placeholder.parent, _WRITTEN_IN):
+            left.append(value)
+        elif isinstance(value, bool):
+            placeholder.replace(exp.Boolean(this=value))
+        elif isinstance(value, int | float | decimal.Decimal):
+            placeholder.replace(exp.Literal.number(str(value)))
+        else:
+            placeholder.replace(exp.Literal.string(str(value)))
+    return left + params[len(placeholders) :]
+
+
 def _identify(node: exp.DynamicIdentifier) -> None:
     """IDENTIFIER('name'): the name of a table or a column, given as text."""
     if not isinstance(node.this, exp.Literal) or not node.this.is_string:
